@@ -10,7 +10,11 @@ const DRIVER_OK: u32 = 4;
 const MAX_QUEUE: u16 = 128;
 #[derive(Clone, Copy)]
 pub enum Kind {
-    Block { readonly: bool, size: u64 },
+    Block {
+        readonly: bool,
+        size: u64,
+        userdata: bool,
+    },
     Network,
     Keyboard,
     Console,
@@ -159,18 +163,32 @@ impl Transport {
             }
             VIRTIO_MMIO_DEVICE_FEATURES_SEL => self.device_page = v,
             VIRTIO_MMIO_DRIVER_FEATURES_SEL => self.driver_page = v,
-            VIRTIO_MMIO_DRIVER_FEATURES if self.driver_page < 2 => {
-                let shift = 32 * self.driver_page;
-                self.features =
-                    (self.features & !(0xffff_ffffu64 << shift)) | (u64::from(v) << shift);
+            VIRTIO_MMIO_DRIVER_FEATURES => {
+                if self.driver_page < 2 {
+                    let shift = 32 * self.driver_page;
+                    self.features =
+                        (self.features & !(0xffff_ffffu64 << shift)) | (u64::from(v) << shift);
+                }
             }
             VIRTIO_MMIO_QUEUE_SEL => self.selected = v as usize,
-            VIRTIO_MMIO_INTERRUPT_ACK if v & 1 != 0 => self.interrupt = false,
-            _ => {
+            VIRTIO_MMIO_INTERRUPT_ACK => {
+                if v & 1 != 0 {
+                    self.interrupt = false;
+                }
+            }
+            VIRTIO_MMIO_QUEUE_NUM
+            | VIRTIO_MMIO_QUEUE_DESC_LOW
+            | VIRTIO_MMIO_QUEUE_DESC_HIGH
+            | VIRTIO_MMIO_QUEUE_AVAIL_LOW
+            | VIRTIO_MMIO_QUEUE_AVAIL_HIGH
+            | VIRTIO_MMIO_QUEUE_USED_LOW
+            | VIRTIO_MMIO_QUEUE_USED_HIGH
+            | VIRTIO_MMIO_QUEUE_READY => {
                 if let Some(q) = self.queues.get_mut(self.selected) {
                     set_queue(q, reg, v, mem)?;
                 }
             }
+            _ => {}
         }
         Ok(())
     }

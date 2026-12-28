@@ -25,6 +25,7 @@ pub struct Bus<'a> {
     vm: &'a VmFd,
     mem: &'a GuestMemoryMmap,
     file: Backing<'a>,
+    userdata: Option<Backing<'a>>,
     devices: Vec<Transport>,
     console_decoder: Decoder,
     console_inbox: ConsoleInbox,
@@ -45,11 +46,13 @@ impl<'a> Bus<'a> {
                 Transport::new(Kind::Block {
                     readonly,
                     size: file.size(),
+                    userdata: false,
                 })?,
                 Transport::new(Kind::Network)?,
                 Transport::new(Kind::Keyboard)?,
             ],
             file,
+            userdata: None,
             console_decoder: Decoder::default(),
             console_inbox: ConsoleInbox::default(),
             console_in: VecDeque::new(),
@@ -63,8 +66,10 @@ impl<'a> Bus<'a> {
             devices: vec![Transport::new(Kind::Block {
                 readonly: false,
                 size: file.size(),
+                userdata: false,
             })?],
             file,
+            userdata: None,
             console_decoder: Decoder::default(),
             console_inbox: ConsoleInbox::default(),
             console_in: VecDeque::new(),
@@ -75,20 +80,31 @@ impl<'a> Bus<'a> {
         vm: &'a VmFd,
         mem: &'a GuestMemoryMmap,
         file: Backing<'a>,
+        userdata: Option<Backing<'a>>,
         width: u32,
         height: u32,
     ) -> Result<Self> {
+        let mut devices = vec![
+            Transport::new(Kind::Block {
+                readonly: false,
+                size: file.size(),
+                userdata: false,
+            })?,
+            Transport::new(Kind::Console)?,
+        ];
+        if let Some(ud) = &userdata {
+            devices.push(Transport::new(Kind::Block {
+                readonly: false,
+                size: ud.size(),
+                userdata: true,
+            })?);
+        }
         Ok(Self {
             vm,
             mem,
-            devices: vec![
-                Transport::new(Kind::Block {
-                    readonly: false,
-                    size: file.size(),
-                })?,
-                Transport::new(Kind::Console)?,
-            ],
+            devices,
             file,
+            userdata,
             console_decoder: Decoder::with_expected_frame(width, height),
             console_inbox: ConsoleInbox::default(),
             console_in: VecDeque::new(),
@@ -138,8 +154,18 @@ impl<'a> Bus<'a> {
             return Ok(());
         };
         let done = match (d.kind, q) {
-            (Kind::Block { readonly, .. }, 0) => {
-                disk::service(&mut self.file, readonly, &mut d.queues[0], self.mem)?
+            (
+                Kind::Block {
+                    readonly, userdata, ..
+                },
+                0,
+            ) => {
+                let backing = if userdata {
+                    self.userdata.as_mut().context("userdata disk missing")?
+                } else {
+                    &mut self.file
+                };
+                disk::service(backing, readonly, &mut d.queues[0], self.mem)?
             }
             (Kind::Network, 1) => packet::service(&mut d.queues, self.mem)?,
             (Kind::Keyboard, 1) => {
@@ -181,6 +207,10 @@ impl<'a> Bus<'a> {
             .devices
             .get_mut(2)
             .context("keyboard is not attached")?;
+        ensure!(
+            matches!(keyboard.kind, Kind::Keyboard),
+            "slot 2 is not a VirtIO keyboard"
+        );
         ensure!(keyboard.active() && !self.injected, "keyboard is not ready");
         let q = &mut keyboard.queues[0];
         for event in [

@@ -4,6 +4,8 @@ mod devices;
 mod image;
 mod serial;
 pub mod session;
+mod session_checks;
+pub mod storage;
 #[cfg(test)]
 mod tests;
 

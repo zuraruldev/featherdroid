@@ -1,10 +1,10 @@
 //! Static KVM guest init. All module, mount, and IPC operations happen inside the VM.
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_long, c_ulong, c_void},
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
-        fs::{FileExt, OpenOptionsExt},
+        fs::{DirBuilderExt, FileExt, OpenOptionsExt},
         io::{AsRawFd, FromRawFd},
         net::UnixStream,
         process::CommandExt,
@@ -29,18 +29,37 @@ const SOL_SOCKET: c_int = 1;
 const SCM_RIGHTS: c_int = 1;
 const MSG_CTRUNC: c_int = 0x8;
 const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
+const O_DIRECTORY: c_int = 0x10000;
 const O_NOFOLLOW: c_int = 0x20000;
 const O_NONBLOCK: c_int = 0x800;
 const INPUT_MAJOR: u64 = 13;
+const AID_SYSTEM: u32 = 1000;
 const AID_INPUT: u32 = 1004;
 
 const MAGIC: [u8; 4] = *b"FDCH";
 const KIND_STATUS: u8 = 1;
 const KIND_FRAME: u8 = 2;
+const KIND_REPLY: u8 = 3;
 const KIND_TOUCH: u8 = 10;
 const KIND_KEY: u8 = 11;
 const KIND_NAV: u8 = 12;
+const KIND_CMD: u8 = 13;
+
+const OP_LIST_APPS: u8 = 1;
+const OP_LAUNCH_APP: u8 = 2;
+const OP_STOP_APP: u8 = 3;
+const OP_INSTALL_BEGIN: u8 = 4;
+const OP_INSTALL_CHUNK: u8 = 5;
+const OP_INSTALL_COMMIT: u8 = 6;
+const OP_UNINSTALL_APP: u8 = 7;
+const OP_NATIVE_BRIDGE: u8 = 8;
+const OP_SYNC: u8 = 9;
+const OP_INSTALL_ABORT: u8 = 10;
+
 const MAX_CMD_PAYLOAD: usize = 64 << 10;
+const MAX_APK_BYTES: u64 = 512 << 20;
+const STAGING_DIR: &str = "/data/local/fd-staging";
+const STAGING_APK: &str = "/data/local/fd-staging/install.apk";
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -159,6 +178,7 @@ struct StreamConfig {
     height: u32,
     dpi: u32,
     fps: u32,
+    userdata: bool,
 }
 
 fn read_stream_config() -> Option<StreamConfig> {
@@ -169,6 +189,7 @@ fn read_stream_config() -> Option<StreamConfig> {
         height: parts.next()?.parse().ok()?,
         dpi: parts.next()?.parse().ok()?,
         fps: parts.next()?.parse().ok()?,
+        userdata: parts.next().is_some_and(|v| v == "1"),
     };
     if !(64..=1920).contains(&cfg.width)
         || !(64..=1080).contains(&cfg.height)
@@ -180,7 +201,7 @@ fn read_stream_config() -> Option<StreamConfig> {
     Some(cfg)
 }
 
-fn root(stream: bool) {
+fn root(stream: Option<StreamConfig>) {
     mount_guest(c"devtmpfs", c"/dev", c"devtmpfs", 0);
     mount_guest(c"proc", c"/proc", c"proc", 0);
     mount_guest(c"sysfs", c"/sys", c"sysfs", 0);
@@ -191,14 +212,33 @@ fn root(stream: bool) {
             load(name, c"");
         }
     }
-    let mmio = if stream {
-        c"device=4K@0xd0000000:5 device=4K@0xd0001000:10"
-    } else {
-        c"device=4K@0xd0000000:5"
+    let mmio = match stream {
+        Some(cfg) if cfg.userdata => {
+            c"device=4K@0xd0000000:5 device=4K@0xd0001000:10 device=4K@0xd0002000:11"
+        }
+        Some(_) => c"device=4K@0xd0000000:5 device=4K@0xd0001000:10",
+        None => c"device=4K@0xd0000000:5",
     };
     load("virtio_mmio", mmio);
     fs::create_dir("/android").unwrap();
     mount_guest(c"/dev/vda", c"/android", c"ext4", 0);
+    if stream.is_some_and(|c| c.userdata) {
+        fs::create_dir_all("/android/data").unwrap();
+        mount_guest(c"/dev/vdb", c"/android/data", c"ext4", 0);
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+            .open("/android/data")
+            .unwrap();
+        // SAFETY: live owned directory fd for mounted /android/data; match ReDroid 0771 system:system.
+        unsafe {
+            check(
+                fchown(dir.as_raw_fd(), AID_SYSTEM, AID_SYSTEM) == 0,
+                "data fchown",
+            );
+            check(fchmod(dir.as_raw_fd(), 0o771) == 0, "data fchmod");
+        }
+    }
     mount_guest(c"/dev", c"/android/dev", c"none", MS_BIND);
     std::env::set_current_dir("/android").unwrap();
     mount_guest(c".", c"/", c"none", MS_MOVE);
@@ -207,18 +247,32 @@ fn root(stream: bool) {
     std::env::set_current_dir("/").unwrap();
 }
 
-fn query(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program)
+fn run_android_cmd(program: &str, args: &[&str]) -> (bool, String) {
+    match Command::new(program)
         .args(args)
         .env("PATH", "/system/bin:/vendor/bin")
         .env("ANDROID_ROOT", "/system")
         .env("ANDROID_DATA", "/data")
         .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            if !err.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&err);
+            }
+            (out.status.success(), text)
+        }
+        Err(e) => (false, format!("{program}: {e}")),
+    }
+}
+
+fn query(program: &str, args: &[&str]) -> Option<String> {
+    let (ok, out) = run_android_cmd(program, args);
+    ok.then_some(out)
 }
 
 fn property(name: &str) -> String {
@@ -291,7 +345,9 @@ fn send_packet(tx: &Mutex<File>, kind: u8, payload: &[u8]) -> io::Result<()> {
     header[0..4].copy_from_slice(&MAGIC);
     header[4] = kind;
     header[8..12].copy_from_slice(&len.to_le_bytes());
-    let mut file = tx.lock().unwrap();
+    let mut file = tx
+        .lock()
+        .map_err(|_| io::Error::other("console lock poisoned"))?;
     file.write_all(&header)?;
     file.write_all(payload)?;
     file.flush()
@@ -299,6 +355,28 @@ fn send_packet(tx: &Mutex<File>, kind: u8, payload: &[u8]) -> io::Result<()> {
 
 fn send_status(tx: &Mutex<File>, msg: &str) {
     let _ = send_packet(tx, KIND_STATUS, msg.as_bytes());
+}
+
+fn send_reply(tx: &Mutex<File>, req_id: u32, ok: bool, body: &str) {
+    let max = 200 << 10;
+    let trimmed = if body.len() <= max {
+        body.as_bytes()
+    } else {
+        let mut end = max;
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        let slice = &body[..end];
+        slice
+            .rfind('\n')
+            .map_or(slice.as_bytes(), |nl| &slice.as_bytes()[..nl])
+    };
+    let mut payload = Vec::with_capacity(8 + trimmed.len());
+    payload.extend_from_slice(&req_id.to_le_bytes());
+    payload.push(u8::from(ok));
+    payload.extend_from_slice(&[0, 0, 0]);
+    payload.extend_from_slice(trimmed);
+    let _ = send_packet(tx, KIND_REPLY, &payload);
 }
 
 fn close_cmsg_fds(control: &[u8], used: usize, keep_index: Option<usize>) -> Option<c_int> {
@@ -309,7 +387,7 @@ fn close_cmsg_fds(control: &[u8], used: usize, keep_index: Option<usize>) -> Opt
     while used.saturating_sub(off) >= size_of::<CMsgHdr>() {
         // SAFETY: off is usize-aligned and within control[..used].
         let hdr = unsafe { std::ptr::read_unaligned(control.as_ptr().add(off).cast::<CMsgHdr>()) };
-        if hdr.cmsg_len < size_of::<CMsgHdr>() || off + hdr.cmsg_len > used {
+        if hdr.cmsg_len < size_of::<CMsgHdr>() || hdr.cmsg_len > used - off {
             break;
         }
         if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
@@ -336,7 +414,7 @@ fn close_cmsg_fds(control: &[u8], used: usize, keep_index: Option<usize>) -> Opt
             }
         }
         let step = (hdr.cmsg_len + align - 1) & !(align - 1);
-        if step == 0 || off + step > used {
+        if step == 0 || step > used - off {
             break;
         }
         off += step;
@@ -608,6 +686,298 @@ fn watch_status(tx: Arc<Mutex<File>>, stop: Arc<AtomicBool>) {
     }
 }
 
+fn is_valid_pkg(pkg: &str) -> bool {
+    if pkg.is_empty() || pkg.len() > 128 {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in pkg.split('.') {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+struct CmdReq {
+    req_id: u32,
+    op: u8,
+    payload: Vec<u8>,
+}
+
+fn list_apps() -> (bool, String) {
+    let mut lines = Vec::new();
+    if let Some(third) = query("/system/bin/cmd", &["package", "list", "packages", "-3"]) {
+        for line in third.lines() {
+            if let Some(pkg) = line.strip_prefix("package:")
+                && is_valid_pkg(pkg)
+            {
+                lines.push(format!("3|{pkg}"));
+            }
+        }
+    }
+    let (ok, all) = run_android_cmd("/system/bin/cmd", &["package", "list", "packages"]);
+    if !ok {
+        return (false, all);
+    }
+    let curated = [
+        "com.android.settings",
+        "com.android.gallery3d",
+        "com.android.contacts",
+        "com.android.camera2",
+        "com.android.documentsui",
+        "com.android.deskclock",
+        "com.android.calculator2",
+        "com.android.calendar",
+    ];
+    for pkg in curated {
+        if all.lines().any(|l| l.strip_prefix("package:") == Some(pkg))
+            && !lines
+                .iter()
+                .any(|l| l.split_once('|').is_some_and(|(_, p)| p == pkg))
+        {
+            lines.push(format!("s|{pkg}"));
+        }
+    }
+    (true, lines.join("\n"))
+}
+
+fn native_bridge_info() -> (bool, String) {
+    let bridge = property("ro.dalvik.vm.native.bridge");
+    let abis = property("ro.product.cpu.abilist");
+    let has_ndk = Path::new("/system/lib64/libndk_translation.so").is_file();
+    let has_arm64_libs = Path::new("/system/lib64/arm64").is_dir();
+    let arm64_abi = abis.split(',').any(|a| a.trim() == "arm64-v8a");
+    (
+        true,
+        format!(
+            "bridge={bridge} abilist={abis} libndk_translation={has_ndk} arm64_syslibs={has_arm64_libs} arm64_advertised={arm64_abi}"
+        ),
+    )
+}
+
+fn is_valid_component(pkg: &str, component: &str) -> bool {
+    let Some(rest) = component
+        .strip_prefix(pkg)
+        .and_then(|s| s.strip_prefix('/'))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 256
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+}
+
+fn launch_android_pkg(pkg: &str) -> (bool, String) {
+    if let Some(resolved) = query(
+        "/system/bin/cmd",
+        &[
+            "package",
+            "resolve-activity",
+            "--brief",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            pkg,
+        ],
+    ) && let Some(component) = resolved
+        .lines()
+        .map(str::trim)
+        .rfind(|line| is_valid_component(pkg, line))
+    {
+        let (ok, out) = run_android_cmd(
+            "/system/bin/cmd",
+            &[
+                "activity",
+                "start-activity",
+                "-W",
+                "-a",
+                "android.intent.action.MAIN",
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "-n",
+                component,
+            ],
+        );
+        if ok {
+            return (true, out);
+        }
+    }
+    run_android_cmd(
+        "/system/bin/sh",
+        &[
+            "/system/bin/monkey",
+            "-p",
+            pkg,
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "1",
+        ],
+    )
+}
+
+fn open_staging_apk() -> io::Result<File> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(STAGING_DIR)?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+        .open(STAGING_DIR)?;
+    // SAFETY: root-only staging directory owned by PID 1 helper (uid 0, gid 0, mode 0700).
+    unsafe {
+        if fchown(dir.as_raw_fd(), 0, 0) != 0 || fchmod(dir.as_raw_fd(), 0o700) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let _ = fs::remove_file(STAGING_APK);
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(STAGING_APK)
+}
+
+fn install_staged_file(mut file: File, total: u64) -> (bool, String) {
+    if let Err(e) = file.seek(SeekFrom::Start(0)) {
+        return (false, format!("cannot rewind staged APK: {e}"));
+    }
+    let size_arg = total.to_string();
+    match Command::new("/system/bin/cmd")
+        .args(["package", "install", "-r", "-S", &size_arg])
+        .stdin(std::process::Stdio::from(file))
+        .env("PATH", "/system/bin:/vendor/bin")
+        .env("ANDROID_ROOT", "/system")
+        .env("ANDROID_DATA", "/data")
+        .output()
+    {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            if !err.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&err);
+            }
+            let ok = out.status.success() && text.lines().any(|l| l.trim() == "Success");
+            (ok, text)
+        }
+        Err(e) => (false, format!("cmd package install: {e}")),
+    }
+}
+
+fn spawn_cmd_worker(tx: Arc<Mutex<File>>, rx: mpsc::Receiver<CmdReq>) {
+    std::thread::spawn(move || {
+        let mut apk_file: Option<(File, u64, u64)> = None;
+        while let Ok(req) = rx.recv() {
+            let (ok, body) = match req.op {
+                OP_LIST_APPS => list_apps(),
+                OP_LAUNCH_APP => match std::str::from_utf8(&req.payload) {
+                    Ok(pkg) if is_valid_pkg(pkg) => launch_android_pkg(pkg),
+                    _ => (false, "invalid package name".into()),
+                },
+                OP_STOP_APP => match std::str::from_utf8(&req.payload) {
+                    Ok(pkg) if is_valid_pkg(pkg) => {
+                        run_android_cmd("/system/bin/cmd", &["activity", "force-stop", pkg])
+                    }
+                    _ => (false, "invalid package name".into()),
+                },
+                OP_UNINSTALL_APP => match std::str::from_utf8(&req.payload) {
+                    Ok(pkg) if is_valid_pkg(pkg) => {
+                        let res =
+                            run_android_cmd("/system/bin/cmd", &["package", "uninstall", pkg]);
+                        if res.0 {
+                            let _ = run_android_cmd("/system/bin/sync", &[]);
+                        }
+                        res
+                    }
+                    _ => (false, "invalid package name".into()),
+                },
+                OP_INSTALL_BEGIN => {
+                    apk_file = None;
+                    let _ = fs::remove_file(STAGING_APK);
+                    if req.payload.len() != 8 {
+                        (false, "invalid install header".into())
+                    } else {
+                        let total = u64::from_le_bytes(req.payload[..8].try_into().unwrap());
+                        if total <= 4 || total > MAX_APK_BYTES {
+                            (false, "APK size out of range (5 bytes..512 MiB)".into())
+                        } else {
+                            match open_staging_apk() {
+                                Ok(f) => {
+                                    apk_file = Some((f, 0, total));
+                                    (true, "staging ready".into())
+                                }
+                                Err(e) => (false, format!("cannot stage APK: {e}")),
+                            }
+                        }
+                    }
+                }
+                OP_INSTALL_CHUNK => match apk_file.as_mut() {
+                    Some((f, written, total)) => {
+                        let next = written.saturating_add(req.payload.len() as u64);
+                        if next > *total {
+                            apk_file = None;
+                            let _ = fs::remove_file(STAGING_APK);
+                            (false, "APK chunk exceeds declared size".into())
+                        } else if let Err(e) = f.write_all(&req.payload) {
+                            apk_file = None;
+                            let _ = fs::remove_file(STAGING_APK);
+                            (false, format!("APK write failed: {e}"))
+                        } else {
+                            *written = next;
+                            (true, String::new())
+                        }
+                    }
+                    None => (false, "no active APK install session".into()),
+                },
+                OP_INSTALL_COMMIT => match apk_file.take() {
+                    Some((mut f, written, total)) => {
+                        let synced = f.flush().and_then(|()| f.sync_data());
+                        let res = if let Err(e) = synced {
+                            drop(f);
+                            (false, format!("APK sync failed: {e}"))
+                        } else if written != total {
+                            drop(f);
+                            (false, format!("incomplete APK: {written}/{total} bytes"))
+                        } else {
+                            let out = install_staged_file(f, total);
+                            if out.0 {
+                                let _ = run_android_cmd("/system/bin/sync", &[]);
+                            }
+                            out
+                        };
+                        let _ = fs::remove_file(STAGING_APK);
+                        res
+                    }
+                    None => (false, "no active APK install session".into()),
+                },
+                OP_INSTALL_ABORT => {
+                    apk_file = None;
+                    let _ = fs::remove_file(STAGING_APK);
+                    (true, "aborted".into())
+                }
+                OP_SYNC => run_android_cmd("/system/bin/sync", &[]),
+                OP_NATIVE_BRIDGE => native_bridge_info(),
+                _ => (false, format!("unknown command op {}", req.op)),
+            };
+            send_reply(&tx, req.req_id, ok, &body);
+        }
+        drop(apk_file);
+        let _ = fs::remove_file(STAGING_APK);
+    });
+}
+
 fn spawn_nav_worker(rx: mpsc::Receiver<&'static str>) {
     std::thread::spawn(move || {
         while let Ok(key) = rx.recv() {
@@ -621,9 +991,11 @@ fn spawn_nav_worker(rx: mpsc::Receiver<&'static str>) {
     });
 }
 
-fn handle_commands(mut rx: File, stop: Arc<AtomicBool>) {
+fn handle_commands(mut rx: File, tx: Arc<Mutex<File>>, stop: Arc<AtomicBool>) {
     let (nav_tx, nav_rx) = mpsc::sync_channel::<&'static str>(8);
     spawn_nav_worker(nav_rx);
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<CmdReq>(16);
+    spawn_cmd_worker(Arc::clone(&tx), cmd_rx);
     let mut uinput: Option<File> = None;
     let mut header = [0u8; 12];
     let mut payload = Vec::new();
@@ -648,6 +1020,25 @@ fn handle_commands(mut rx: File, stop: Arc<AtomicBool>) {
         payload.resize(len, 0);
         if len > 0 && rx.read_exact(&mut payload).is_err() {
             break;
+        }
+        if kind == KIND_CMD && payload.len() >= 8 {
+            let req_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+            let op = payload[4];
+            let req = CmdReq {
+                req_id,
+                op,
+                payload: payload[8..].to_vec(),
+            };
+            match cmd_tx.try_send(req) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    send_reply(&tx, req_id, false, "guest command queue full");
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    send_reply(&tx, req_id, false, "guest command worker stopped");
+                }
+            }
+            continue;
         }
         if kind == KIND_NAV && !payload.is_empty() {
             let key = match payload[0] {
@@ -730,14 +1121,14 @@ fn stream_agent(cfg: StreamConfig) -> ! {
     let frame_stop = Arc::clone(&stop);
     std::thread::spawn(move || stream_frames(cfg, frame_tx, frame_stop));
 
-    handle_commands(rx, stop);
+    handle_commands(rx, tx, stop);
     std::process::exit(0)
 }
 
 fn main() {
     assert_eq!(std::process::id(), 1, "guest init only");
     let stream = read_stream_config();
-    root(stream.is_some());
+    root(stream);
     // SAFETY: this static guest bootstrap is single-threaded. The forked helper runs
     // alongside Android while PID 1 replaces itself with Android init.
     let child = unsafe { fork() };

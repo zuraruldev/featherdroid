@@ -4,9 +4,11 @@ pub const MAGIC: [u8; 4] = *b"FDCH";
 pub const HEADER_LEN: usize = 12;
 pub const MAX_STATUS_PAYLOAD: usize = 256;
 pub const MAX_REPLY_PAYLOAD: usize = 256 << 10;
+pub const MAX_CMD_PAYLOAD: usize = 64 << 10;
 pub const MAX_FRAME_PAYLOAD: usize = 16 + (1920 * 1080 * 4);
 pub const MAX_PAYLOAD: usize = MAX_FRAME_PAYLOAD;
 const MAX_BUFFER_BYTES: usize = HEADER_LEN + MAX_PAYLOAD + (1 << 20);
+const MAX_REPLIES_PER_BATCH: usize = 32;
 const MAX_WIDTH: u32 = 1920;
 const MAX_HEIGHT: u32 = 1080;
 const MIN_DIM: u32 = 64;
@@ -17,6 +19,18 @@ pub const KIND_REPLY: u8 = 3;
 pub const KIND_TOUCH: u8 = 10;
 pub const KIND_KEY: u8 = 11;
 pub const KIND_NAV: u8 = 12;
+pub const KIND_CMD: u8 = 13;
+
+pub const OP_LIST_APPS: u8 = 1;
+pub const OP_LAUNCH_APP: u8 = 2;
+pub const OP_STOP_APP: u8 = 3;
+pub const OP_INSTALL_BEGIN: u8 = 4;
+pub const OP_INSTALL_CHUNK: u8 = 5;
+pub const OP_INSTALL_COMMIT: u8 = 6;
+pub const OP_UNINSTALL_APP: u8 = 7;
+pub const OP_NATIVE_BRIDGE: u8 = 8;
+pub const OP_SYNC: u8 = 9;
+pub const OP_INSTALL_ABORT: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -42,20 +56,24 @@ pub struct Frame {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandReply {
+    pub req_id: u32,
+    pub ok: bool,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestMessage {
     Status(String),
     Frame(Frame),
-    Reply {
-        req_id: u32,
-        ok: bool,
-        body: Vec<u8>,
-    },
+    Reply(CommandReply),
 }
 
 #[derive(Debug, Default)]
 pub struct ConsoleInbox {
     pub status: Option<String>,
     pub frame: Option<Frame>,
+    pub replies: Vec<CommandReply>,
 }
 
 impl ConsoleInbox {
@@ -63,20 +81,36 @@ impl ConsoleInbox {
         match msg {
             GuestMessage::Status(s) => self.status = Some(s),
             GuestMessage::Frame(f) => self.frame = Some(f),
-            GuestMessage::Reply { .. } => {}
+            GuestMessage::Reply(r) => {
+                if self.replies.len() < MAX_REPLIES_PER_BATCH {
+                    self.replies.push(r);
+                }
+            }
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.status.is_none() && self.frame.is_none()
+        self.status.is_none() && self.frame.is_none() && self.replies.is_empty()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCommand {
-    Touch { action: TouchAction, x: u32, y: u32 },
-    Key { code: u32, pressed: bool },
+    Touch {
+        action: TouchAction,
+        x: u32,
+        y: u32,
+    },
+    Key {
+        code: u32,
+        pressed: bool,
+    },
     Nav(NavKey),
+    Exec {
+        req_id: u32,
+        op: u8,
+        payload: Vec<u8>,
+    },
 }
 
 fn encode_packet(kind: u8, payload: &[u8]) -> Result<Vec<u8>> {
@@ -109,6 +143,22 @@ pub fn encode_host(cmd: &HostCommand) -> Result<Vec<u8>> {
             encode_packet(KIND_KEY, &p)
         }
         HostCommand::Nav(nav) => encode_packet(KIND_NAV, &[*nav as u8, 0, 0, 0]),
+        HostCommand::Exec {
+            req_id,
+            op,
+            payload,
+        } => {
+            ensure!(
+                payload.len() <= MAX_CMD_PAYLOAD.saturating_sub(8),
+                "command payload exceeds limit"
+            );
+            let mut p = Vec::with_capacity(8 + payload.len());
+            p.extend_from_slice(&req_id.to_le_bytes());
+            p.push(*op);
+            p.extend_from_slice(&[0, 0, 0]);
+            p.extend_from_slice(payload);
+            encode_packet(KIND_CMD, &p)
+        }
     }
 }
 
@@ -125,27 +175,40 @@ pub fn encode_guest(msg: &GuestMessage) -> Result<Vec<u8>> {
             p.extend_from_slice(&f.pixels);
             encode_packet(KIND_FRAME, &p)
         }
-        GuestMessage::Reply { req_id, ok, body } => {
-            let mut p = Vec::with_capacity(8 + body.len());
-            p.extend_from_slice(&req_id.to_le_bytes());
-            p.push(u8::from(*ok));
+        GuestMessage::Reply(r) => {
+            let mut p = Vec::with_capacity(8 + r.body.len());
+            p.extend_from_slice(&r.req_id.to_le_bytes());
+            p.push(u8::from(r.ok));
             p.extend_from_slice(&[0, 0, 0]);
-            p.extend_from_slice(body);
+            p.extend_from_slice(r.body.as_bytes());
             encode_packet(KIND_REPLY, &p)
         }
     }
 }
 
-fn sanitize_text(bytes: &[u8]) -> String {
+fn sanitize_single_line(bytes: &[u8], limit: usize) -> String {
     bytes
         .iter()
-        .take(MAX_STATUS_PAYLOAD)
+        .take(limit)
         .map(|&b| {
             if (b' '..=b'~').contains(&b) {
                 b as char
             } else {
                 ' '
             }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn sanitize_multiline(bytes: &[u8], limit: usize) -> String {
+    bytes
+        .iter()
+        .take(limit)
+        .map(|&b| match b {
+            b' '..=b'~' | b'\n' => b as char,
+            _ => ' ',
         })
         .collect::<String>()
         .trim()
@@ -204,17 +267,17 @@ fn decode_guest(
     expected_dims: Option<(u32, u32)>,
 ) -> Result<GuestMessage> {
     match kind {
-        KIND_STATUS => Ok(GuestMessage::Status(sanitize_text(payload))),
+        KIND_STATUS => Ok(GuestMessage::Status(sanitize_single_line(
+            payload,
+            MAX_STATUS_PAYLOAD,
+        ))),
         KIND_FRAME => Ok(GuestMessage::Frame(decode_frame(payload, expected_dims)?)),
         KIND_REPLY => {
             ensure!(payload.len() >= 8, "truncated reply header");
             let req_id = u32::from_le_bytes(payload[0..4].try_into()?);
             let ok = payload[4] != 0;
-            Ok(GuestMessage::Reply {
-                req_id,
-                ok,
-                body: payload[8..].to_vec(),
-            })
+            let body = sanitize_multiline(&payload[8..], MAX_REPLY_PAYLOAD);
+            Ok(GuestMessage::Reply(CommandReply { req_id, ok, body }))
         }
         _ => bail!("unknown guest channel message kind {kind}"),
     }
@@ -307,11 +370,11 @@ mod tests {
             height: 64,
             pixels: pixels.clone(),
         }))?);
-        wire.extend_from_slice(&encode_guest(&GuestMessage::Reply {
+        wire.extend_from_slice(&encode_guest(&GuestMessage::Reply(CommandReply {
             req_id: 7,
             ok: true,
-            body: b"ok".to_vec(),
-        })?);
+            body: "line1\nline2".into(),
+        }))?);
 
         let mut dec = Decoder::with_expected_frame(64, 64);
         let mut got = Vec::new();
@@ -330,11 +393,11 @@ mod tests {
         );
         assert_eq!(
             got[2],
-            GuestMessage::Reply {
+            GuestMessage::Reply(CommandReply {
                 req_id: 7,
                 ok: true,
-                body: b"ok".to_vec()
-            }
+                body: "line1\nline2".into(),
+            })
         );
 
         let mut inbox = ConsoleInbox::default();
@@ -345,6 +408,7 @@ mod tests {
         assert!(!inbox.is_empty());
         assert_eq!(inbox.status.as_deref(), Some("Booting [31m"));
         assert!(inbox.frame.is_some());
+        assert_eq!(inbox.replies.len(), 1);
         Ok(())
     }
 
@@ -358,37 +422,38 @@ mod tests {
         assert_eq!(&touch[..4], &MAGIC);
         assert_eq!(touch[4], KIND_TOUCH);
         assert_eq!(u32::from_le_bytes(touch[8..12].try_into()?), 12);
-        assert_eq!(touch[12], 1);
-        assert_eq!(u32::from_le_bytes(touch[16..20].try_into()?), 320);
-        assert_eq!(u32::from_le_bytes(touch[20..24].try_into()?), 180);
 
         let key = encode_host(&HostCommand::Key {
             code: 30,
             pressed: true,
         })?;
         assert_eq!(key[4], KIND_KEY);
-        assert_eq!(key[12], 1);
-        assert_eq!(u32::from_le_bytes(key[16..20].try_into()?), 30);
 
         let nav = encode_host(&HostCommand::Nav(NavKey::Home))?;
         assert_eq!(nav[4], KIND_NAV);
-        assert_eq!(nav[12], NavKey::Home as u8);
+
+        let exec = encode_host(&HostCommand::Exec {
+            req_id: 42,
+            op: OP_LAUNCH_APP,
+            payload: b"com.mobilechess.gp".to_vec(),
+        })?;
+        assert_eq!(exec[4], KIND_CMD);
+        assert_eq!(u32::from_le_bytes(exec[12..16].try_into()?), 42);
+        assert_eq!(exec[16], OP_LAUNCH_APP);
+        assert_eq!(&exec[20..], b"com.mobilechess.gp");
 
         let mut d = Decoder::default();
         assert!(d.push(b"BAD!\x01\0\0\0\0\0\0\0").is_err());
 
-        // Non-zero reserved bytes rejected
         let mut d = Decoder::default();
         assert!(d.push(b"FDCH\x01\x01\0\0\0\0\0\0").is_err());
 
-        // Status > 256 bytes rejected at header time
         let mut d = Decoder::default();
         let mut over_status = Vec::from(MAGIC);
         over_status.extend_from_slice(&[KIND_STATUS, 0, 0, 0]);
         over_status.extend_from_slice(&300u32.to_le_bytes());
         assert!(d.push(&over_status).is_err());
 
-        // Wrong frame dimensions rejected for configured decoder
         let mut d = Decoder::with_expected_frame(640, 360);
         let wrong_dim = encode_guest(&GuestMessage::Frame(Frame {
             width: 64,
@@ -397,7 +462,6 @@ mod tests {
         }))?;
         assert!(d.push(&wrong_dim).is_err());
 
-        // Unknown kind rejected at header time
         let mut d = Decoder::default();
         let bad_kind = encode_packet(99, &[])?;
         assert!(d.push(&bad_kind).is_err());

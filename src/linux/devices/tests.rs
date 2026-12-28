@@ -44,6 +44,7 @@ fn mmio_features_queue_setup_and_reset() -> Result<()> {
     let mut d = Transport::new(Kind::Block {
         readonly: false,
         size: disk::SIZE,
+        userdata: false,
     })?;
     assert_eq!(d.register(VIRTIO_MMIO_MAGIC_VALUE), 0x74726976);
     assert_eq!(d.register(VIRTIO_MMIO_DEVICE_ID), 2);
@@ -62,6 +63,11 @@ fn mmio_features_queue_setup_and_reset() -> Result<()> {
     d.configure(VIRTIO_MMIO_QUEUE_USED_LOW, 0x3000, &mem)?;
     d.configure(VIRTIO_MMIO_QUEUE_READY, 1, &mem)?;
     assert_eq!(d.register(VIRTIO_MMIO_QUEUE_READY), 1);
+    // Spurious/zero interrupt acks and non-queue register writes must not fail on a ready queue.
+    d.configure(VIRTIO_MMIO_INTERRUPT_ACK, 0, &mem)?;
+    d.configure(VIRTIO_MMIO_DRIVER_FEATURES_SEL, 2, &mem)?;
+    d.configure(VIRTIO_MMIO_DRIVER_FEATURES, 0, &mem)?;
+    assert!(d.configure(VIRTIO_MMIO_QUEUE_NUM, 8, &mem).is_err());
     mem.write_obj(9u16, GuestAddress(0x2002))?;
     assert!(ring::pop(&mut d.queues[0], &mem).is_err());
     d.configure(VIRTIO_MMIO_STATUS, 0, &mem)?;
@@ -193,6 +199,7 @@ fn block_advertises_a_transfer_that_fits_the_queue() -> Result<()> {
     let d = Transport::new(Kind::Block {
         readonly: false,
         size: 4 << 30,
+        userdata: false,
     })?;
     assert_eq!(d.register(VIRTIO_MMIO_DEVICE_FEATURES) & 6, 6);
     let mut cfg = [0u8; 16];

@@ -1,7 +1,17 @@
 use super::{
-    channel::{ConsoleInbox, Frame, HostCommand, NavKey, TouchAction, encode_host},
+    channel::{
+        CommandReply, ConsoleInbox, Frame, HostCommand, NavKey, OP_INSTALL_ABORT, OP_INSTALL_BEGIN,
+        OP_INSTALL_CHUNK, OP_INSTALL_COMMIT, OP_LAUNCH_APP, OP_LIST_APPS, OP_NATIVE_BRIDGE,
+        OP_STOP_APP, OP_SYNC, OP_UNINSTALL_APP, TouchAction, encode_host,
+    },
     devices::{Backing, Bus, archive},
     image, serial, start_cpu,
+    storage::{self, UserdataVolume},
+};
+use crate::{
+    games,
+    graphics::DisplayPreset,
+    resources::{self, CpuProfile},
 };
 use anyhow::{Context, Result, bail, ensure};
 use featherdroid::Profile;
@@ -10,22 +20,29 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Kvm, VcpuExit};
 use std::{
-    collections::VecDeque,
-    fs::{DirBuilder, File, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
+    collections::{HashMap, VecDeque},
+    fs::{File, OpenOptions},
+    io::Read,
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use vm_memory::{GuestAddress, GuestMemoryBackend};
 
+pub use super::session_checks::{app_check, cache_dir, frame_check, save_cache_screenshot};
+#[cfg(test)]
+pub use super::session_checks::{frame_is_non_blank, frames_differ_significantly};
+
 const COM1: u16 = 0x3f8;
 const MAX_OUTBOUND_QUEUE: usize = 256 << 10;
+const MAX_APK_BYTES: u64 = 512 << 20;
+const APK_CHUNK_BYTES: usize = 48 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AndroidSpec {
@@ -36,23 +53,27 @@ pub struct AndroidSpec {
     pub fps: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    pub profile: Profile,
+    pub preset: DisplayPreset,
+    pub cpu: CpuProfile,
+    pub data_dir: Option<PathBuf>,
+}
+
 #[must_use]
-pub fn spec(profile: Profile) -> AndroidSpec {
-    match profile {
-        Profile::Lite => AndroidSpec {
-            mib: 1536,
-            width: 640,
-            height: 360,
-            dpi: 160,
-            fps: 15,
-        },
-        Profile::General => AndroidSpec {
-            mib: 2048,
-            width: 960,
-            height: 540,
-            dpi: 200,
-            fps: 30,
-        },
+pub fn spec_for(profile: Profile, preset: DisplayPreset) -> AndroidSpec {
+    let (width, height, dpi, fps) = preset.params();
+    let mib = match profile {
+        Profile::Lite => 1536,
+        Profile::General => 2048,
+    };
+    AndroidSpec {
+        mib,
+        width,
+        height,
+        dpi,
+        fps,
     }
 }
 
@@ -64,14 +85,23 @@ pub enum SessionState {
     Stopped,
 }
 
-struct Shared {
+#[derive(Default)]
+struct PendingMap {
+    closed: bool,
+    map: HashMap<u32, mpsc::SyncSender<CommandReply>>,
+}
+
+pub(super) struct Shared {
     stop: AtomicBool,
     // Mutex guarantees worker cannot exit until it clears tid, preventing pthread_kill races.
     tid: Mutex<Option<libc::pthread_t>>,
     frame_seq: AtomicU64,
+    next_req_id: AtomicU32,
     outbound: Mutex<VecDeque<u8>>,
     frame: Mutex<Option<(u64, Frame)>>,
     state: Mutex<SessionState>,
+    pending: Mutex<PendingMap>,
+    install_lock: Mutex<()>,
 }
 
 struct TidGuard<'a>(&'a Mutex<Option<libc::pthread_t>>);
@@ -83,16 +113,58 @@ impl Drop for TidGuard<'_> {
     }
 }
 
+/// Ensures `stop` is flagged and all pending RPC waiters are woken even if `run_vm` panics.
+struct SessionExitGuard<'a>(&'a Shared);
+impl Drop for SessionExitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Release);
+        if let Ok(mut p) = self.0.pending.lock() {
+            p.closed = true;
+            p.map.clear();
+        }
+    }
+}
+
 impl Shared {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             stop: AtomicBool::new(false),
             tid: Mutex::new(None),
             frame_seq: AtomicU64::new(0),
+            next_req_id: AtomicU32::new(1),
             outbound: Mutex::new(VecDeque::new()),
             frame: Mutex::new(None),
             state: Mutex::new(SessionState::Booting("Opening Android image...".into())),
+            pending: Mutex::new(PendingMap::default()),
+            install_lock: Mutex::new(()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn close_for_test(&self, state: SessionState) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut st) = self.state.lock() {
+            *st = state;
+        }
+        if let Ok(mut p) = self.pending.lock() {
+            p.closed = true;
+            p.map.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_pending_for_test(&self, id: u32, tx: mpsc::SyncSender<CommandReply>) {
+        self.pending.lock().unwrap().map.insert(id, tx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn frame_seq_for_test(&self) -> u64 {
+        self.frame_seq.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn state_for_test(&self) -> SessionState {
+        self.state.lock().unwrap().clone()
     }
 
     fn kick(&self) {
@@ -107,13 +179,36 @@ impl Shared {
         }
     }
 
-    fn push_outbound(&self, bytes: &[u8]) {
-        if let Ok(mut q) = self.outbound.lock()
-            && q.len().saturating_add(bytes.len()) <= MAX_OUTBOUND_QUEUE
-        {
+    fn try_push_outbound(&self, bytes: &[u8]) -> Result<bool> {
+        let mut q = self
+            .outbound
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session outbound queue poisoned"))?;
+        if q.len().saturating_add(bytes.len()) <= MAX_OUTBOUND_QUEUE {
             q.extend(bytes);
+            drop(q);
+            self.kick();
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        self.kick();
+    }
+
+    fn push_outbound_wait(&self, bytes: &[u8], timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                bail!("Android session is stopping");
+            }
+            if self.try_push_outbound(bytes)? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out queueing command to Android guest");
+            }
+            self.kick();
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn drain_outbound(&self, bus: &mut Bus<'_>) {
@@ -131,7 +226,16 @@ impl Shared {
         }
     }
 
-    fn handle_inbox(&self, inbox: ConsoleInbox) {
+    pub(super) fn handle_inbox(&self, inbox: ConsoleInbox) {
+        if !inbox.replies.is_empty()
+            && let Ok(mut p) = self.pending.lock()
+        {
+            for reply in inbox.replies {
+                if let Some(tx) = p.map.remove(&reply.req_id) {
+                    let _ = tx.send(reply);
+                }
+            }
+        }
         if let Some(frame) = inbox.frame {
             let seq = self.frame_seq.load(Ordering::Relaxed) + 1;
             if let Ok(mut slot) = self.frame.lock() {
@@ -211,29 +315,6 @@ fn unblock_wake_signal() -> Result<()> {
     Ok(())
 }
 
-fn overlay_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|h| h.join(".cache"))
-        })?;
-    let dir = base.join("featherdroid");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .ok()?;
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    // SAFETY: geteuid has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-    (meta.file_type().is_dir() && !meta.file_type().is_symlink() && meta.uid() == euid)
-        .then_some(dir)
-}
-
 fn open_validated_root(root: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -253,16 +334,24 @@ fn open_validated_root(root: &Path) -> Result<File> {
 fn run_vm(
     kernel_file: File,
     root_file: File,
+    userdata_vol: Option<UserdataVolume>,
     initrd: Vec<u8>,
     cfg: AndroidSpec,
+    cpu_profile: CpuProfile,
     shared: Arc<Shared>,
 ) -> Result<()> {
     unblock_wake_signal()?;
+    cpu_profile.apply_current_thread();
     let ram = cfg.mib << 20;
-    let dir = overlay_dir();
+    let dir = cache_dir();
     let disk = Backing::overlay_in(&root_file, dir.as_deref())
         .or_else(|_| Backing::overlay(&root_file))
         .context("cannot create temporary overlay")?;
+    let userdata = userdata_vol
+        .as_ref()
+        .map(|u| Backing::direct(&u.file))
+        .transpose()
+        .context("invalid persistent userdata image")?;
     let memory = image::load_file(kernel_file, ram, &initrd, true)?;
     let kvm = Kvm::new().context("cannot open /dev/kvm; check virtualization and permissions")?;
     ensure!(
@@ -290,7 +379,7 @@ fn run_vm(
     let mut console = serial::attach_streaming(&vm)?;
     let mut cpu = vm.create_vcpu(0)?;
     start_cpu(&kvm, &cpu)?;
-    let mut bus = Bus::android_stream(&vm, &memory, disk, cfg.width, cfg.height)?;
+    let mut bus = Bus::android_stream(&vm, &memory, disk, userdata, cfg.width, cfg.height)?;
 
     if let Ok(mut st) = shared.state.lock() {
         *st = SessionState::Booting("Booting Linux kernel...".into());
@@ -342,33 +431,248 @@ fn run_vm(
         }
     };
 
-    outcome.with_context(|| format!("Guest serial tail:\n{}", console.writer().tail()))
+    drop(bus);
+    let sync_res = userdata_vol
+        .as_ref()
+        .map_or(Ok(()), |u| u.file.sync_data())
+        .context("failed to sync persistent userdata image");
+    outcome
+        .and(sync_res)
+        .with_context(|| format!("Guest serial tail:\n{}", console.writer().tail()))
 }
 
 pub struct AndroidSession {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     pub spec: AndroidSpec,
+    pub userdata_path: Option<PathBuf>,
+    pub memory_warning: Option<String>,
     started: Instant,
 }
 
+#[derive(Clone)]
+pub struct SessionControl {
+    shared: Arc<Shared>,
+}
+
+impl SessionControl {
+    #[cfg(test)]
+    pub(super) fn from_shared(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+
+    fn state_error(&self, op: u8) -> anyhow::Error {
+        if let Ok(st) = self.shared.state.lock()
+            && let SessionState::Error(err) = &*st
+        {
+            return anyhow::anyhow!("Android session failed during command (op={op}): {err}");
+        }
+        anyhow::anyhow!("Android session is not running")
+    }
+
+    pub fn exec(&self, op: u8, payload: &[u8], timeout: Duration) -> Result<CommandReply> {
+        let mut req_id = self.shared.next_req_id.fetch_add(1, Ordering::Relaxed);
+        if req_id == 0 {
+            req_id = self.shared.next_req_id.fetch_add(1, Ordering::Relaxed);
+        }
+        let wire = encode_host(&HostCommand::Exec {
+            req_id,
+            op,
+            payload: payload.to_vec(),
+        })?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut p = self
+                .shared
+                .pending
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session command lock poisoned"))?;
+            if p.closed || self.shared.stop.load(Ordering::Acquire) {
+                return Err(self.state_error(op));
+            }
+            p.map.insert(req_id, tx);
+        }
+        if let Err(e) = self
+            .shared
+            .push_outbound_wait(&wire, timeout.min(Duration::from_secs(5)))
+        {
+            if let Ok(mut p) = self.shared.pending.lock() {
+                p.map.remove(&req_id);
+            }
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(reply) => Ok(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut p) = self.shared.pending.lock() {
+                    p.map.remove(&req_id);
+                }
+                bail!(
+                    "Android guest command (op={op}) timed out after {}s",
+                    timeout.as_secs()
+                )
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.state_error(op)),
+        }
+    }
+
+    pub fn list_apps(&self) -> Result<Vec<(String, bool)>> {
+        let reply = self.exec(OP_LIST_APPS, &[], Duration::from_secs(15))?;
+        ensure!(reply.ok, "listing Android apps failed: {}", reply.body);
+        Ok(parse_app_list(&reply.body))
+    }
+
+    pub fn launch_app(&self, profile: Profile, pkg: &str) -> Result<String> {
+        ensure!(
+            games::is_allowed_in_edition(profile, pkg),
+            "package {pkg:?} is not allowed in {profile:?} edition"
+        );
+        if profile == Profile::Lite {
+            for other in games::other_lite_packages(pkg) {
+                let _ = self.stop_app(other);
+            }
+        }
+        let reply = self.exec(OP_LAUNCH_APP, pkg.as_bytes(), Duration::from_secs(15))?;
+        ensure!(reply.ok, "launch {pkg} failed: {}", reply.body);
+        Ok(reply.body)
+    }
+
+    pub fn stop_app(&self, pkg: &str) -> Result<String> {
+        ensure!(games::is_valid_package(pkg), "invalid package name {pkg:?}");
+        let reply = self.exec(OP_STOP_APP, pkg.as_bytes(), Duration::from_secs(10))?;
+        ensure!(reply.ok, "stop {pkg} failed: {}", reply.body);
+        Ok(reply.body)
+    }
+
+    pub fn uninstall_app(&self, profile: Profile, pkg: &str) -> Result<String> {
+        ensure!(
+            games::is_allowed_in_edition(profile, pkg),
+            "package {pkg:?} is not allowed in {profile:?} edition"
+        );
+        let reply = self.exec(OP_UNINSTALL_APP, pkg.as_bytes(), Duration::from_secs(30))?;
+        ensure!(reply.ok, "uninstall {pkg} failed: {}", reply.body);
+        Ok(reply.body)
+    }
+
+    pub fn install_apk(&self, path: &Path) -> Result<String> {
+        let _guard = self
+            .shared
+            .install_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("APK install lock poisoned"))?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .with_context(|| format!("cannot open APK {path:?}"))?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "APK path must be a regular file");
+        let len = meta.len();
+        ensure!(
+            len > 4 && len <= MAX_APK_BYTES,
+            "APK size out of supported range (5 bytes..512 MiB)"
+        );
+        let mut magic = [0u8; 4];
+        file.read_exact(&mut magic)
+            .context("cannot read APK header")?;
+        ensure!(
+            magic == [0x50, 0x4b, 0x03, 0x04],
+            "file is not a valid APK/ZIP archive"
+        );
+        let begin = self.exec(
+            OP_INSTALL_BEGIN,
+            &len.to_le_bytes(),
+            Duration::from_secs(10),
+        )?;
+        ensure!(begin.ok, "APK staging failed: {}", begin.body);
+
+        let result = self.stream_and_commit_apk(&mut file, &magic, len);
+        if result.is_err() {
+            let _ = self.exec(OP_INSTALL_ABORT, &[], Duration::from_secs(3));
+        }
+        result
+    }
+
+    fn stream_and_commit_apk(&self, file: &mut File, magic: &[u8; 4], len: u64) -> Result<String> {
+        let mut buf = vec![0u8; APK_CHUNK_BYTES];
+        buf[..4].copy_from_slice(magic);
+        let rest = file.read(&mut buf[4..])?;
+        let first = 4 + rest;
+        let mut sent = first as u64;
+        let chunk = self.exec(OP_INSTALL_CHUNK, &buf[..first], Duration::from_secs(15))?;
+        ensure!(chunk.ok, "APK transfer failed: {}", chunk.body);
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            sent = sent.saturating_add(n as u64);
+            ensure!(sent <= len, "APK changed size during transfer");
+            let chunk = self.exec(OP_INSTALL_CHUNK, &buf[..n], Duration::from_secs(15))?;
+            ensure!(chunk.ok, "APK transfer failed: {}", chunk.body);
+        }
+        ensure!(sent == len, "short read while streaming APK");
+        let commit = self.exec(OP_INSTALL_COMMIT, &[], Duration::from_secs(90))?;
+        ensure!(commit.ok, "APK install failed: {}", commit.body);
+        Ok(commit.body)
+    }
+
+    pub fn native_bridge_status(&self) -> Result<String> {
+        let reply = self.exec(OP_NATIVE_BRIDGE, &[], Duration::from_secs(10))?;
+        ensure!(reply.ok, "native bridge query failed: {}", reply.body);
+        Ok(reply.body)
+    }
+}
+
 impl AndroidSession {
-    pub fn start(kernel: &Path, root: &Path, profile: Profile) -> Result<Self> {
+    #[must_use]
+    pub fn control(&self) -> SessionControl {
+        SessionControl {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    pub fn start(kernel: &Path, root: &Path, cfg: SessionConfig) -> Result<Self> {
         install_wake_signal()?;
-        let cfg = spec(profile);
+        let spec = spec_for(cfg.profile, cfg.preset);
+        let memory_warning = resources::enforce_headroom(spec.mib)?;
         let root_file = open_validated_root(root)?;
-        let (kernel_file, initrd) =
-            archive::android_stream(kernel, cfg.width, cfg.height, cfg.dpi, cfg.fps)?;
+        let root_meta = root_file.metadata()?;
+        let userdata_vol = match &cfg.data_dir {
+            Some(dir) => {
+                let vol = storage::open_userdata(dir, cfg.profile)?;
+                let ud_meta = vol.file.metadata()?;
+                ensure!(
+                    (root_meta.dev(), root_meta.ino()) != (ud_meta.dev(), ud_meta.ino()),
+                    "persistent userdata image must not be the same file as the base Android rootfs"
+                );
+                Some(vol)
+            }
+            None => None,
+        };
+        let userdata_path = userdata_vol.as_ref().map(|u| u.path.clone());
+        let (kernel_file, initrd) = archive::android_stream(
+            kernel,
+            spec.width,
+            spec.height,
+            spec.dpi,
+            spec.fps,
+            userdata_vol.is_some(),
+        )?;
         let shared = Arc::new(Shared::new());
         let worker_shared = Arc::clone(&shared);
+        let cpu = cfg.cpu;
         let worker = thread::Builder::new()
             .name("android-kvm".into())
             .spawn(move || {
+                let _exit_guard = SessionExitGuard(&worker_shared);
                 let res = run_vm(
                     kernel_file,
                     root_file,
+                    userdata_vol,
                     initrd,
-                    cfg,
+                    spec,
+                    cpu,
                     Arc::clone(&worker_shared),
                 );
                 if let Ok(mut st) = worker_shared.state.lock() {
@@ -381,7 +685,9 @@ impl AndroidSession {
         Ok(Self {
             shared,
             worker: Some(worker),
-            spec: cfg,
+            spec,
+            userdata_path,
+            memory_warning,
             started: Instant::now(),
         })
     }
@@ -433,23 +739,48 @@ impl AndroidSession {
             x: clamped_x,
             y: clamped_y,
         }) {
-            self.shared.push_outbound(&bytes);
+            let _ = self.shared.try_push_outbound(&bytes);
         }
     }
 
     pub fn send_key(&self, code: u32, pressed: bool) {
         if let Ok(bytes) = encode_host(&HostCommand::Key { code, pressed }) {
-            self.shared.push_outbound(&bytes);
+            let _ = self.shared.try_push_outbound(&bytes);
         }
     }
 
     pub fn send_nav(&self, nav: NavKey) {
         if let Ok(bytes) = encode_host(&HostCommand::Nav(nav)) {
-            self.shared.push_outbound(&bytes);
+            let _ = self.shared.try_push_outbound(&bytes);
         }
     }
 
+    pub fn list_apps(&self) -> Result<Vec<(String, bool)>> {
+        self.control().list_apps()
+    }
+
+    pub fn launch_app(&self, profile: Profile, pkg: &str) -> Result<String> {
+        self.control().launch_app(profile, pkg)
+    }
+
+    pub fn install_apk(&self, path: &Path) -> Result<String> {
+        self.control().install_apk(path)
+    }
+
+    pub fn uninstall_app(&self, profile: Profile, pkg: &str) -> Result<String> {
+        self.control().uninstall_app(profile, pkg)
+    }
+
+    pub fn native_bridge_status(&self) -> Result<String> {
+        self.control().native_bridge_status()
+    }
+
     pub fn stop(&mut self) {
+        if self.userdata_path.is_some() && matches!(self.state(), SessionState::Running { .. }) {
+            let _ = self
+                .control()
+                .exec(OP_SYNC, &[], Duration::from_millis(2500));
+        }
         self.shared.stop.store(true, Ordering::Release);
         if let Some(handle) = self.worker.take() {
             while !handle.is_finished() {
@@ -467,227 +798,18 @@ impl Drop for AndroidSession {
     }
 }
 
-pub fn write_ppm(path: &Path, frame: &Frame) -> Result<()> {
-    let expected = (frame.width as usize)
-        .checked_mul(frame.height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .context("screenshot dimensions overflow")?;
-    ensure!(
-        frame.pixels.len() == expected,
-        "screenshot buffer length mismatch"
-    );
-    let rgb_len = (frame.width as usize)
-        .checked_mul(frame.height as usize)
-        .and_then(|n| n.checked_mul(3))
-        .context("screenshot RGB size overflow")?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .context("cannot create screenshot; choose an unused path")?;
-    write!(file, "P6\n{} {}\n255\n", frame.width, frame.height)?;
-    let mut rgb = Vec::with_capacity(rgb_len);
-    for px in frame.pixels.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&px[..3]);
-    }
-    file.write_all(&rgb)?;
-    Ok(())
-}
-
 #[must_use]
-pub fn frame_is_non_blank(frame: &Frame) -> bool {
-    let mut first = None;
-    let mut bright = 0usize;
-    let mut distinct = false;
-    for px in frame.pixels.as_chunks::<4>().0 {
-        let rgb = [px[0], px[1], px[2]];
-        if rgb[0] >= 80 || rgb[1] >= 80 || rgb[2] >= 80 {
-            bright += 1;
-        }
-        match first {
-            None => first = Some(rgb),
-            Some(prev) if prev != rgb => distinct = true,
-            _ => {}
-        }
-        if bright > 64 && distinct {
-            return true;
-        }
-    }
-    false
-}
-
-#[must_use]
-pub fn frames_differ_significantly(a: &Frame, b: &Frame) -> bool {
-    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
-        return true;
-    }
-    let total = (a.width as usize) * (a.height as usize);
-    let changed = a
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(b.pixels.as_chunks::<4>().0.iter())
-        .filter(|(p, q)| p[0] != q[0] || p[1] != q[1] || p[2] != q[2])
-        .count();
-    changed * 50 > total
-}
-
-fn wait_for_change(
-    session: &AndroidSession,
-    before: &Frame,
-    seq_before: u64,
-    timeout: Duration,
-) -> Result<bool> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        match session.state() {
-            SessionState::Error(err) => bail!("Android stream session failed: {err}"),
-            SessionState::Stopped => bail!("Android stream session stopped early"),
-            SessionState::Running { .. } | SessionState::Booting(_) => {}
-        }
-        if session.frame_seq() > seq_before
-            && let Some(cur) = session.latest_frame()
-            && frames_differ_significantly(before, &cur)
-        {
-            return Ok(true);
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Ok(false)
-}
-
-pub fn frame_check(
-    profile: Profile,
-    kernel: &Path,
-    root: &Path,
-    screenshot: Option<&Path>,
-) -> Result<()> {
-    let start = Instant::now();
-    let deadline = Duration::from_secs(180);
-    let mut session = AndroidSession::start(kernel, root, profile)?;
-    let mut ready_frame: Option<Frame> = None;
-    let mut boot_ready = false;
-
-    while start.elapsed() < deadline {
-        match session.state() {
-            SessionState::Error(err) => bail!("Android stream session failed: {err}"),
-            SessionState::Stopped => bail!("Android stream session stopped early"),
-            SessionState::Running { status, frames } => {
-                if status == "Android 12 ready" {
-                    boot_ready = true;
-                }
-                if frames > 0
-                    && boot_ready
-                    && let Some(frame) = session.latest_frame()
-                    && frame_is_non_blank(&frame)
-                {
-                    ready_frame = Some(frame);
-                    break;
-                }
-            }
-            SessionState::Booting(_) => {}
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-
-    let first_frame = ready_frame.context("timed out waiting for non-blank Android 12 frame")?;
-    thread::sleep(Duration::from_millis(3500));
-    let before_frame = session.latest_frame().unwrap_or(first_frame);
-    let seq_before = session.frame_seq();
-    let tx = session.spec.width * 34 / 100;
-    let ty = session.spec.height * 71 / 100;
-    session.send_touch(TouchAction::Down, tx, ty);
-    thread::sleep(Duration::from_millis(80));
-    session.send_touch(TouchAction::Up, tx, ty);
-
-    let mut changed = wait_for_change(&session, &before_frame, seq_before, Duration::from_secs(5))?;
-    if !changed {
-        session.send_nav(NavKey::Recents);
-        changed = wait_for_change(&session, &before_frame, seq_before, Duration::from_secs(4))?;
-    }
-    ensure!(
-        changed,
-        "Android display did not visibly respond to touch/nav input"
-    );
-
-    thread::sleep(Duration::from_millis(500));
-    let final_frame = session.latest_frame().unwrap_or(before_frame);
-    let total_frames = session.frame_seq();
-    if let Some(path) = screenshot {
-        write_ppm(path, &final_frame)?;
-    }
-    let stop_start = Instant::now();
-    session.stop();
-    let stop_ms = stop_start.elapsed().as_millis();
-    println!(
-        "{profile:?}: KVM, {} MiB guest, {}x{} Android 12 frames={} (post-input={}) in {} ms, clean stop in {} ms",
-        session.spec.mib,
-        final_frame.width,
-        final_frame.height,
-        seq_before,
-        total_frames,
-        start.elapsed().as_millis(),
-        stop_ms,
-    );
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_non_blank_frames_and_protects_screenshot_files() -> Result<()> {
-        let blank = Frame {
-            width: 64,
-            height: 64,
-            pixels: vec![0; 64 * 64 * 4],
+pub fn parse_app_list(body: &str) -> Vec<(String, bool)> {
+    let mut apps = Vec::new();
+    for line in body.lines() {
+        let Some((tag, pkg)) = line.split_once('|') else {
+            continue;
         };
-        assert!(!frame_is_non_blank(&blank));
-        let dim = Frame {
-            width: 64,
-            height: 64,
-            pixels: [12, 20, 30, 255].repeat(64 * 64),
-        };
-        assert!(!frame_is_non_blank(&dim));
-        let solid = Frame {
-            width: 64,
-            height: 64,
-            pixels: [120, 140, 160, 255].repeat(64 * 64),
-        };
-        assert!(!frame_is_non_blank(&solid));
-        let mut varied = solid.clone();
-        varied.pixels[0..4].copy_from_slice(&[250, 250, 250, 255]);
-        assert!(frame_is_non_blank(&varied));
-        assert!(!frames_differ_significantly(&solid, &varied));
-        assert!(frames_differ_significantly(&blank, &varied));
-
-        let tmp = tempfile::tempdir()?;
-        let out = tmp.path().join("shot.ppm");
-        write_ppm(&out, &varied)?;
-        assert!(std::fs::read(&out)?.starts_with(b"P6\n64 64\n255\n"));
-        assert!(write_ppm(&out, &varied).is_err());
-        let bad = Frame {
-            width: 64,
-            height: 64,
-            pixels: vec![0; 10],
-        };
-        assert!(write_ppm(&tmp.path().join("bad.ppm"), &bad).is_err());
-
-        // Shared inbox publishes frame before sequence and updates running state cleanly.
-        let shared = Shared::new();
-        shared.handle_inbox(ConsoleInbox {
-            status: Some("Android 12 ready".into()),
-            frame: Some(varied),
-        });
-        assert_eq!(shared.frame_seq.load(Ordering::Acquire), 1);
-        assert!(matches!(
-            *shared.state.lock().unwrap(),
-            SessionState::Running { frames: 1, .. }
-        ));
-        Ok(())
+        let pkg = pkg.trim();
+        if !games::is_valid_package(pkg) || apps.iter().any(|(p, _)| p == pkg) {
+            continue;
+        }
+        apps.push((pkg.to_owned(), tag.trim() == "3"));
     }
+    apps
 }

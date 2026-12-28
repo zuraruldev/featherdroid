@@ -1,11 +1,27 @@
 use std::{fs, process::Command};
+
 fn player() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_featherdroid"));
     cmd.env("SDL_VIDEODRIVER", "missing");
     cmd
 }
+
 #[test]
-fn android_requires_an_explicit_safe_image() {
+fn system_info_and_android_cli_validation() {
+    let info = player().arg("--system-info").output().unwrap();
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let stdout = String::from_utf8(info.stdout).unwrap();
+    assert!(stdout.contains("FeatherDroid v1.0.0"), "{stdout}");
+    assert!(stdout.contains("KVM (/dev/kvm):"), "{stdout}");
+    assert!(stdout.contains("Edition General:"), "{stdout}");
+    assert!(stdout.contains("Edition Lite:"), "{stdout}");
+    assert!(stdout.contains("Magic Chess: Go Go"), "{stdout}");
+    assert!(stdout.contains("Seven Knights Idle Adventure"), "{stdout}");
+
     let tmp = tempfile::tempdir().unwrap();
     let bad = tmp.path().join("bad.img");
     fs::write(&bad, b"never overwrite").unwrap();
@@ -51,12 +67,26 @@ fn android_requires_an_explicit_safe_image() {
         vec!["--android", "kernel"],
         vec!["--android-frame-check"],
         vec!["--android-frame-check", "kernel"],
+        vec!["--android-app-check"],
+        vec!["--android-app-check", "kernel"],
         vec!["--screenshot", "out.ppm"],
         vec!["--android-check", "k", "i", "--screenshot", "out.ppm"],
+        vec!["--persist", "--data-dir", "d", "--android", "k", "r"],
+        vec![
+            "--lite",
+            "--android-app-check",
+            "k",
+            "r",
+            "--launch",
+            "com.android.settings",
+        ],
+        vec!["--android-app-check", "k", "r", "--graphics", "unknown"],
+        vec!["--android-app-check", "k", "r", "--cpu-profile", "unknown"],
     ] {
         assert!(!player().args(args).output().unwrap().status.success());
     }
 }
+
 #[test]
 #[ignore = "requires KVM, a trusted Arch kernel package and local ReDroid 12 ext4 image"]
 fn android_stream_renders_frames_and_accepts_input() {
@@ -84,6 +114,69 @@ fn android_stream_renders_frames_and_accepts_input() {
     );
     assert!(fs::read(&shot).unwrap().starts_with(b"P6\n640 360\n255\n"));
 }
+
+#[test]
+#[ignore = "requires KVM, a trusted Arch kernel package and local ReDroid 12 ext4 image"]
+fn android_app_check_persistence_and_native_bridge() {
+    let kernel = std::env::var_os("FEATHERDROID_TEST_KERNEL").unwrap();
+    let image = std::env::var_os("FEATHERDROID_ANDROID_IMAGE").unwrap();
+    let meta = fs::metadata(&image).unwrap();
+    let before = (meta.modified().unwrap(), meta.len());
+    let data_dir = tempfile::tempdir().unwrap();
+
+    // General edition: persistent general-userdata.img, app listing, native bridge audit, launch Settings.
+    let gen_out = player()
+        .args(["--general", "--android-app-check"])
+        .arg(&kernel)
+        .arg(&image)
+        .arg("--data-dir")
+        .arg(data_dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let gen_text = String::from_utf8(gen_out.stdout).unwrap();
+    assert!(
+        gen_text.contains("General:")
+            && gen_text.contains("general-userdata.img")
+            && gen_text.contains("launch=com.android.settings(")
+            && gen_text.contains("native_bridge:"),
+        "{gen_text}"
+    );
+    assert!(data_dir.path().join("general-userdata.img").is_file());
+
+    // Lite edition: separate lite-userdata.img, 1536 MiB, Eco preset & CPU, clean stop.
+    let lite_out = player()
+        .args(["--lite", "--android-app-check"])
+        .arg(&kernel)
+        .arg(&image)
+        .arg("--data-dir")
+        .arg(data_dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        lite_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lite_out.stderr)
+    );
+    let lite_text = String::from_utf8(lite_out.stdout).unwrap();
+    assert!(
+        lite_text.contains("Lite:")
+            && lite_text.contains("1536 MiB")
+            && lite_text.contains("lite-userdata.img")
+            && lite_text.contains("native_bridge:"),
+        "{lite_text}"
+    );
+    assert!(data_dir.path().join("lite-userdata.img").is_file());
+
+    // Base rootfs image must remain completely unmodified.
+    let after = fs::metadata(&image).unwrap();
+    assert_eq!((after.modified().unwrap(), after.len()), before);
+}
+
 #[test]
 #[ignore = "requires KVM, a trusted Arch kernel package and local ReDroid 12 ext4 image"]
 fn android_framework_responds_in_both_profiles() {

@@ -1,5 +1,7 @@
 use super::*;
 use sdl2::pixels::PixelFormatEnum;
+use std::path::PathBuf;
+
 fn click(x: i32, y: i32) -> Event {
     Event::MouseButtonDown {
         timestamp: 0,
@@ -24,7 +26,7 @@ fn key(code: Keycode) -> Event {
 fn capture(c: &WindowCanvas, name: &str) -> Result<()> {
     if let Some(dir) = std::env::var_os("FEATHERDROID_CAPTURE_DIR") {
         let (w, h) = c.output_size().map_err(sdl)?;
-        let path = std::path::PathBuf::from(dir).join(format!("{name}.ppm"));
+        let path = PathBuf::from(dir).join(format!("{name}.ppm"));
         let mut file = std::fs::File::create_new(path)?;
         use std::io::Write;
         write!(file, "P6\n{w} {h}\n255\n")?;
@@ -37,6 +39,7 @@ fn activate(c: &mut WindowCanvas, p: &mut Player, event: Event) -> Result<()> {
     assert!(dispatch(action, c, p)?);
     Ok(())
 }
+
 #[test]
 #[ignore = "requires KVM and SDL video (can use SDL_VIDEODRIVER=dummy)"]
 fn desktop_round_trip() -> Result<()> {
@@ -54,14 +57,14 @@ fn desktop_round_trip() -> Result<()> {
     assert_eq!(l.click(1110, 130, &p), None);
     activate(&mut c, &mut p, click(1020, 195))?;
     assert_eq!(p.profile, Profile::Lite);
-    paint(&mut c, &mut t, &p)?;
+    paint(&mut c, &mut t, &mut p)?;
     capture(&c, "off")?;
     for profile in [Profile::Lite, Profile::General] {
         assert_eq!(p.profile, profile);
         activate(&mut c, &mut p, click(1020, 90))?;
         assert!(p.machine.is_some(), "{:?}", p.error);
         assert_eq!(l.click(1020, 195, &p), None);
-        paint(&mut c, &mut t, &p)?;
+        paint(&mut c, &mut t, &mut p)?;
         capture(&c, &format!("{profile:?}"))?;
         let sample = Rect::new(480, 326, 1, 1);
         assert_eq!(
@@ -69,20 +72,20 @@ fn desktop_round_trip() -> Result<()> {
             [255, 245, 187]
         );
         activate(&mut c, &mut p, key(Keycode::Right))?;
-        paint(&mut c, &mut t, &p)?;
+        paint(&mut c, &mut t, &mut p)?;
         assert_ne!(
             c.read_pixels(sample, PixelFormatEnum::RGB24).map_err(sdl)?,
             [255, 245, 187]
         );
         activate(&mut c, &mut p, click(90, 146))?;
-        paint(&mut c, &mut t, &p)?;
+        paint(&mut c, &mut t, &mut p)?;
         assert_eq!(
             c.read_pixels(Rect::new(90, 146, 1, 1), PixelFormatEnum::RGB24)
                 .map_err(sdl)?,
             [255, 245, 187]
         );
         activate(&mut c, &mut p, click(1020, 145))?;
-        paint(&mut c, &mut t, &p)?;
+        paint(&mut c, &mut t, &mut p)?;
         assert_eq!(
             c.read_pixels(sample, PixelFormatEnum::RGB24).map_err(sdl)?,
             [255, 245, 187]
@@ -134,8 +137,9 @@ fn error_after_restart_focus_resets_controls() -> Result<()> {
     assert_eq!(p.focus, Some(Button::Power));
     assert_eq!(p.hover, None);
     let creator = c.texture_creator();
-    paint(&mut c, &mut Text::load(&creator)?, &p)
+    paint(&mut c, &mut Text::load(&creator)?, &mut p)
 }
+
 #[test]
 fn system_shortcuts_never_trigger_power_or_profile_changes() {
     let mut p = Player::new(Profile::General);
@@ -162,33 +166,37 @@ fn android_desktop_round_trip() -> Result<()> {
     let win = s
         .video()
         .map_err(sdl)?
-        .window("FeatherDroid | Android 12", 1126, 640)
+        .window("FeatherDroid Lite | Android 12", 1126, 680)
         .hidden()
         .build()?;
     let mut c = win.into_canvas().software().build()?;
     let creator = c.texture_creator();
     let mut t = Text::load(&creator)?;
     let mut p = Player::new_android(Profile::Lite, kernel, image);
-    paint(&mut c, &mut t, &p)?;
-    capture(&c, "android-off")?;
+    paint(&mut c, &mut t, &mut p)?;
+    capture(&c, "v1-lite-library")?;
 
-    // Start Android via Power button click
+    // Toggle to General while stopped and capture its library state, then return to Lite.
+    activate(&mut c, &mut p, key(Keycode::P))?;
+    assert_eq!(p.profile, Profile::General);
+    paint(&mut c, &mut t, &mut p)?;
+    capture(&c, "v1-general-library")?;
+    activate(&mut c, &mut p, key(Keycode::P))?;
+    assert_eq!(p.profile, Profile::Lite);
+
+    // Start Android via Power button click (automatically switches to live Screen view).
     activate(&mut c, &mut p, click(1020, 90))?;
     assert!(p.android.is_some(), "{:?}", p.error);
-    paint(&mut c, &mut t, &p)?;
-    capture(&c, "android-booting")?;
+    assert_eq!(p.view, ViewMode::Screen);
+    paint(&mut c, &mut t, &mut p)?;
+    capture(&c, "v1-android-booting")?;
 
     let deadline = Instant::now() + Duration::from_secs(180);
     while Instant::now() < deadline {
         p.poll_android();
         assert!(p.error.is_none(), "{:?}", p.error);
-        let ready = p.android.as_ref().is_some_and(|s| {
-            matches!(
-                s.state(),
-                SessionState::Running { ref status, .. } if status == "Android 12 ready"
-            )
-        });
-        if ready
+        if p.android_boot_complete()
+            && p.apps_loaded
             && let Some(frame) = &p.android_frame
             && crate::linux::session::frame_is_non_blank(frame)
         {
@@ -196,15 +204,40 @@ fn android_desktop_round_trip() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(p.android_ready() && p.android_frame.is_some());
-    std::thread::sleep(Duration::from_millis(3500));
+    assert!(p.android_ready() && p.android_frame.is_some() && p.apps_loaded);
+    std::thread::sleep(Duration::from_millis(3000));
     p.poll_android();
-    paint(&mut c, &mut t, &p)?;
-    capture(&c, "android-home")?;
+    paint(&mut c, &mut t, &mut p)?;
+    capture(&c, "v1-android-home")?;
 
-    // Tap the Gallery icon (34% x, 71% y) inside the Android viewport and verify app opens
-    let before = p.android_frame.as_ref().unwrap().clone();
+    // Verify Shot button writes a real PPM screenshot to disk.
     let l = Layout::new(c.window().size());
+    let shot_btn = l.button_for(Button::Shot, true);
+    activate(&mut c, &mut p, click(shot_btn.x() + 20, shot_btn.y() + 20))?;
+    let saved = p
+        .notice
+        .as_deref()
+        .and_then(|n| n.strip_prefix("Saved "))
+        .expect("Shot button should save PPM");
+    assert!(std::fs::read(saved)?.starts_with(b"P6\n640 360\n255\n"));
+    let _ = std::fs::remove_file(saved);
+
+    // Toggle Library view while running, wait for live refresh to settle, then return to Screen.
+    let view_btn = l.button_for(Button::View, true);
+    activate(&mut c, &mut p, click(view_btn.x() + 20, view_btn.y() + 20))?;
+    assert_eq!(p.view, ViewMode::Library);
+    let refresh_deadline = Instant::now() + Duration::from_secs(5);
+    while p.loading_apps && Instant::now() < refresh_deadline {
+        p.poll_android();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    paint(&mut c, &mut t, &mut p)?;
+    capture(&c, "v1-lite-library-live")?;
+    activate(&mut c, &mut p, click(view_btn.x() + 20, view_btn.y() + 20))?;
+    assert_eq!(p.view, ViewMode::Screen);
+
+    // Tap the Gallery icon (34% x, 71% y) inside the Android viewport and verify app opens.
+    let before = p.android_frame.as_ref().unwrap().clone();
     let vx = (l.viewport.x + l.viewport.width * 34 / 100) as i32;
     let vy = (l.viewport.y + l.viewport.height * 71 / 100) as i32;
     activate(&mut c, &mut p, click(vx, vy))?;
@@ -234,14 +267,17 @@ fn android_desktop_round_trip() -> Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(changed, "Android desktop display did not open app on tap");
-    std::thread::sleep(Duration::from_millis(600));
-    p.poll_android();
-    paint(&mut c, &mut t, &p)?;
-    capture(&c, "android-gallery")?;
+    let settle_deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < settle_deadline {
+        p.poll_android();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    paint(&mut c, &mut t, &mut p)?;
+    capture(&c, "v1-android-gallery")?;
 
-    // Click Home button on the right control rail, verify screen transitions back, then stop cleanly
+    // Click Home button on the right control rail, verify screen transitions back, then stop cleanly.
     let gallery_frame = p.android_frame.as_ref().unwrap().clone();
-    let home = l.button(Button::Home);
+    let home = l.button_for(Button::Home, true);
     activate(&mut c, &mut p, click(home.x() + 20, home.y() + 20))?;
     let home_deadline = Instant::now() + Duration::from_secs(4);
     let mut returned = false;

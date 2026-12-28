@@ -1,33 +1,87 @@
 #[cfg(test)]
 mod checks;
 mod display;
+mod games;
+mod graphics;
 mod keymap;
+mod layout;
+mod library_view;
 mod linux;
 mod player;
+mod resources;
 mod text;
+
 use anyhow::{Result, bail, ensure};
 use featherdroid::{Input, Machine, Profile};
-use std::path::Path;
+use graphics::DisplayPreset;
+use linux::{
+    session::{SessionConfig, spec_for},
+    storage,
+};
+use player::AndroidLaunchOptions;
+use resources::CpuProfile;
+use std::path::{Path, PathBuf};
 
-const USAGE: &str = "featherdroid [--general | --lite] [--check | --linux-check PATH | --devices-check PATH [--disk NEW_PATH] | --android-check KERNEL ROOTFS | --android KERNEL ROOTFS | --android-frame-check KERNEL ROOTFS [--screenshot NEW_PATH]]\n  --check                        Test the diagnostic framebuffer and input without a window.\n  --linux-check PATH             Boot a trusted local x86-64 bzImage to PID 1 and exit.\n  --devices-check PATH           Verify disk, isolated Ethernet and keyboard using two Arch guest boots.\n  --disk NEW_PATH                Preserve the fresh 8 MiB test image; never overwrites files.\n  --android-check KERNEL ROOTFS  Check Android 12 headlessly on a trusted ReDroid ext4 image.\n  --android KERNEL ROOTFS        Launch the interactive Android 12 desktop player.\n  --android-frame-check K R      Verify live Android 12 frames, input and clean stop headlessly.\n  --screenshot NEW_PATH          Save the verified Android frame as a P6 PPM; never overwrites files.";
+const USAGE: &str = "\
+featherdroid [--general | --lite] [MODE] [OPTIONS]
+  --system-info                  Print host KVM, RAM, GPU, and edition readiness without booting a VM.
+  --check                        Test the diagnostic framebuffer and input without a window.
+  --linux-check PATH             Boot a trusted local x86-64 bzImage to PID 1 and exit.
+  --devices-check PATH           Verify disk, isolated Ethernet and keyboard using two Arch guest boots.
+  --disk NEW_PATH                Preserve the fresh 8 MiB test image; never overwrites files.
+  --android-check KERNEL ROOTFS  Check Android 12 headlessly on a trusted ReDroid ext4 image.
+  --android KERNEL ROOTFS        Launch the interactive Android 12 desktop player & game launcher.
+  --android-frame-check K R      Verify live Android 12 frames, input and clean stop headlessly.
+  --android-app-check K R        Verify persistent storage, app listing, native bridge, APK install/launch.
+  --screenshot NEW_PATH          Save the verified Android frame as a P6 PPM; never overwrites files.
+  --persist                      Persist /data in $XDG_DATA_HOME/featherdroid/{general,lite}-userdata.img.
+  --data-dir DIR                 Persist /data in DIR/{general,lite}-userdata.img.
+  --graphics PRESET              Resolution/FPS preset: eco, balanced, hd, smooth.
+  --cpu-profile PROFILE          Guest vCPU scheduling profile: eco, balanced, performance.
+  --apk FILE                     Install an APK file once Android 12 is ready (--android / --android-app-check).
+  --uninstall PACKAGE            Uninstall an Android package once ready (--android-app-check).
+  --launch PACKAGE               Launch an Android package once ready (--android / --android-app-check).";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Mode<'a> {
     Window,
+    SystemInfo,
     Diagnostic,
     Linux(&'a str),
     AndroidCheck(&'a str, &'a str),
     AndroidWindow(&'a str, &'a str),
     AndroidFrameCheck(&'a str, &'a str, Option<&'a str>),
+    AndroidAppCheck(&'a str, &'a str),
     Devices(&'a str, Option<&'a str>),
 }
 
-fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
+#[derive(Debug, PartialEq, Eq)]
+struct Parsed<'a> {
+    profile: Profile,
+    mode: Mode<'a>,
+    persist: bool,
+    data_dir: Option<&'a str>,
+    graphics: Option<DisplayPreset>,
+    cpu: Option<CpuProfile>,
+    apk: Option<&'a str>,
+    uninstall: Option<&'a str>,
+    launch: Option<&'a str>,
+}
+
+fn options<'a>(args: &[&'a str]) -> Result<Parsed<'a>> {
     let mut profile = None;
     let mut mode = Mode::Window;
     let mut disk = None;
     let mut screenshot = None;
+    let mut persist = false;
+    let mut data_dir = None;
+    let mut graphics = None;
+    let mut cpu = None;
+    let mut apk = None;
+    let mut uninstall = None;
+    let mut launch = None;
     let mut args = args.iter().copied();
+
     while let Some(arg) = args.next() {
         match arg {
             "--general" | "--lite" if profile.is_none() => {
@@ -37,17 +91,20 @@ fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
                     Profile::General
                 })
             }
-            "--check"
+            "--system-info"
+            | "--check"
             | "--linux-check"
             | "--devices-check"
             | "--android-check"
             | "--android"
             | "--android-frame-check"
+            | "--android-app-check"
                 if mode != Mode::Window =>
             {
-                bail!("conflicting checks\n{USAGE}")
+                bail!("conflicting modes\n{USAGE}")
             }
-            "--android-check" | "--android" | "--android-frame-check" => {
+            "--system-info" => mode = Mode::SystemInfo,
+            "--android-check" | "--android" | "--android-frame-check" | "--android-app-check" => {
                 let mut next = || {
                     args.next()
                         .filter(|s| !s.is_empty() && !s.starts_with("--"))
@@ -57,7 +114,8 @@ fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
                 mode = match arg {
                     "--android-check" => Mode::AndroidCheck(k, r),
                     "--android" => Mode::AndroidWindow(k, r),
-                    _ => Mode::AndroidFrameCheck(k, r, None),
+                    "--android-frame-check" => Mode::AndroidFrameCheck(k, r, None),
+                    _ => Mode::AndroidAppCheck(k, r),
                 };
             }
             "--check" => mode = Mode::Diagnostic,
@@ -86,9 +144,67 @@ fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
                         .ok_or_else(|| anyhow::anyhow!("--screenshot requires an unused path"))?,
                 );
             }
+            "--persist" if !persist && data_dir.is_none() => persist = true,
+            "--data-dir" if data_dir.is_none() && !persist => {
+                data_dir = Some(
+                    args.next()
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .ok_or_else(|| anyhow::anyhow!("--data-dir requires a directory path"))?,
+                );
+            }
+            "--graphics" if graphics.is_none() => {
+                let val = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--graphics requires eco, balanced, hd, or smooth")
+                    })?;
+                graphics = Some(DisplayPreset::parse(val)?);
+            }
+            "--cpu-profile" if cpu.is_none() => {
+                let val = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--cpu-profile requires eco, balanced, or performance")
+                    })?;
+                cpu = Some(CpuProfile::parse(val)?);
+            }
+            "--apk" if apk.is_none() => {
+                apk = Some(
+                    args.next()
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .ok_or_else(|| anyhow::anyhow!("--apk requires an APK file path"))?,
+                );
+            }
+            "--uninstall" if uninstall.is_none() => {
+                let pkg = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--uninstall requires an Android package name")
+                    })?;
+                ensure!(
+                    games::is_valid_package(pkg),
+                    "invalid Android package name {pkg:?}"
+                );
+                uninstall = Some(pkg);
+            }
+            "--launch" if launch.is_none() => {
+                let pkg = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| anyhow::anyhow!("--launch requires an Android package name"))?;
+                ensure!(
+                    games::is_valid_package(pkg),
+                    "invalid Android package name {pkg:?}"
+                );
+                launch = Some(pkg);
+            }
             _ => bail!("Unknown or repeated option: {arg:?}\n{USAGE}"),
         }
     }
+
     if disk.is_some() {
         let Mode::Devices(path, _) = mode else {
             bail!("--disk requires --devices-check");
@@ -101,7 +217,134 @@ fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
         };
         mode = Mode::AndroidFrameCheck(k, r, screenshot);
     }
-    Ok((profile.unwrap_or(Profile::General), mode))
+    let is_android_stream = matches!(
+        mode,
+        Mode::AndroidWindow(_, _) | Mode::AndroidFrameCheck(_, _, _) | Mode::AndroidAppCheck(_, _)
+    );
+    if (persist || data_dir.is_some() || graphics.is_some() || cpu.is_some()) && !is_android_stream
+    {
+        bail!(
+            "--persist, --data-dir, --graphics, and --cpu-profile require --android, --android-frame-check, or --android-app-check"
+        );
+    }
+    let supports_apps = matches!(
+        mode,
+        Mode::AndroidWindow(_, _) | Mode::AndroidAppCheck(_, _)
+    );
+    if (apk.is_some() || launch.is_some()) && !supports_apps {
+        bail!("--apk and --launch require --android or --android-app-check");
+    }
+    if uninstall.is_some() && !matches!(mode, Mode::AndroidAppCheck(_, _)) {
+        bail!("--uninstall requires --android-app-check");
+    }
+
+    let profile = profile.unwrap_or(Profile::General);
+    if let Some(pkg) = launch {
+        ensure!(
+            games::is_allowed_in_edition(profile, pkg),
+            "package {pkg:?} is not allowed in {profile:?} edition (Lite only allows Magic Chess: Go Go and Seven Knights Idle Adventure)"
+        );
+    }
+    if let Some(pkg) = uninstall {
+        ensure!(
+            games::is_allowed_in_edition(profile, pkg),
+            "package {pkg:?} cannot be uninstalled in {profile:?} edition (Lite only manages Magic Chess: Go Go and Seven Knights Idle Adventure)"
+        );
+    }
+
+    Ok(Parsed {
+        profile,
+        mode,
+        persist,
+        data_dir,
+        graphics,
+        cpu,
+        apk,
+        uninstall,
+        launch,
+    })
+}
+
+fn resolve_data_dir(persist: bool, data_dir: Option<&str>) -> Result<Option<PathBuf>> {
+    if let Some(dir) = data_dir {
+        return Ok(Some(PathBuf::from(dir)));
+    }
+    if persist {
+        return Ok(Some(storage::default_data_dir()?));
+    }
+    Ok(None)
+}
+
+fn print_system_info() {
+    let kvm_ok = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok();
+    let threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let mke2fs_ok = std::process::Command::new("mke2fs")
+        .arg("-V")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    println!("FeatherDroid v{}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "KVM (/dev/kvm): {}",
+        if kvm_ok { "ready" } else { "unavailable" }
+    );
+    println!("Host CPU threads: {threads}");
+    match resources::host_memory() {
+        Some(m) => {
+            println!(
+                "Host Memory: {} MiB total, {} MiB available, {} MiB swap free ({} MiB swap total)",
+                m.total_mib, m.available_mib, m.swap_free_mib, m.swap_total_mib
+            );
+            for (name, p) in [("General", Profile::General), ("Lite", Profile::Lite)] {
+                let s = spec_for(p, DisplayPreset::default_for(p));
+                let adv = resources::check_headroom(s.mib, m);
+                let note = adv.warning.as_deref().unwrap_or("ok");
+                println!(
+                    "Edition {name}: {} MiB guest, {}x{} @ {} fps, CPU {} ({note})",
+                    s.mib,
+                    s.width,
+                    s.height,
+                    s.fps,
+                    CpuProfile::default_for(p).label()
+                );
+            }
+        }
+        None => println!("Host Memory: unavailable"),
+    }
+    let gpus = graphics::detect_gpus();
+    println!("Graphics: {}", graphics::format_gpu_summary(&gpus));
+    for g in &gpus {
+        println!(
+            "  DRM {}: driver={} pci={} mesa_render_capable={}",
+            g.node, g.driver, g.pci_id, g.mesa_render_capable
+        );
+    }
+    println!(
+        "Persistent storage tool (mke2fs): {}",
+        if mke2fs_ok {
+            "ready"
+        } else {
+            "missing (install e2fsprogs)"
+        }
+    );
+    println!("Lite game slots:");
+    for slot in games::LITE_GAMES {
+        println!(
+            "  - {} ({}) [{} MiB, recommended: {}, CPU {}]",
+            slot.name,
+            slot.package,
+            slot.guest_mib,
+            slot.preset.label(),
+            slot.cpu.label()
+        );
+    }
 }
 
 fn check(p: Profile) -> Result<()> {
@@ -139,25 +382,64 @@ fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    let (profile, probe) = options(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-    match probe {
+    let parsed = options(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let preset = parsed
+        .graphics
+        .unwrap_or_else(|| DisplayPreset::default_for(parsed.profile));
+    let cpu = parsed
+        .cpu
+        .unwrap_or_else(|| CpuProfile::default_for(parsed.profile));
+    let data_dir = resolve_data_dir(parsed.persist, parsed.data_dir)?;
+
+    match parsed.mode {
+        Mode::SystemInfo => {
+            print_system_info();
+            Ok(())
+        }
         Mode::AndroidCheck(kernel, root) => {
-            linux::check(profile, kernel, linux::Check::Android(root.into()))
+            linux::check(parsed.profile, kernel, linux::Check::Android(root.into()))
         }
-        Mode::AndroidWindow(kernel, root) => {
-            display::run_android(profile, kernel.into(), root.into())
-        }
+        Mode::AndroidWindow(kernel, root) => display::run_android(AndroidLaunchOptions {
+            profile: parsed.profile,
+            kernel: kernel.into(),
+            root: root.into(),
+            preset,
+            cpu,
+            data_dir,
+            startup_apk: parsed.apk.map(PathBuf::from),
+            startup_launch: parsed.launch.map(ToOwned::to_owned),
+        }),
         Mode::AndroidFrameCheck(kernel, root, shot) => linux::session::frame_check(
-            profile,
+            SessionConfig {
+                profile: parsed.profile,
+                preset,
+                cpu,
+                data_dir,
+            },
             Path::new(kernel),
             Path::new(root),
             shot.map(Path::new),
         ),
-        Mode::Window => display::run(profile),
-        Mode::Diagnostic => check(profile),
-        Mode::Linux(path) => linux::check(profile, path, linux::Check::Kernel),
-        Mode::Devices(path, disk) => {
-            linux::check(profile, path, linux::Check::Devices(disk.map(Into::into)))
-        }
+        Mode::AndroidAppCheck(kernel, root) => linux::session::app_check(
+            SessionConfig {
+                profile: parsed.profile,
+                preset,
+                cpu,
+                data_dir,
+            },
+            Path::new(kernel),
+            Path::new(root),
+            parsed.apk.map(Path::new),
+            parsed.uninstall,
+            parsed.launch,
+        ),
+        Mode::Window => display::run(parsed.profile),
+        Mode::Diagnostic => check(parsed.profile),
+        Mode::Linux(path) => linux::check(parsed.profile, path, linux::Check::Kernel),
+        Mode::Devices(path, disk) => linux::check(
+            parsed.profile,
+            path,
+            linux::Check::Devices(disk.map(Into::into)),
+        ),
     }
 }

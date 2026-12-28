@@ -1,10 +1,12 @@
 use crate::{
     keymap::to_linux_key,
+    library_view::paint_library,
     linux::{
         channel::{NavKey, TouchAction},
         session::SessionState,
     },
-    player::{Action, Button, FOOT, Layout, Player, SIDE, TOP, rss},
+    player::{Action, AndroidLaunchOptions, Button, FOOT, Layout, Player, SIDE, TOP, ViewMode},
+    resources,
     text::Text,
 };
 use anyhow::{Context, Result, anyhow};
@@ -18,17 +20,19 @@ use sdl2::{
     render::WindowCanvas,
     video::FullscreenType,
 };
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const INK: Color = Color::RGB(16, 19, 26);
 const PANEL: Color = Color::RGB(29, 33, 43);
+const BTN_BG: Color = Color::RGB(45, 51, 65);
+const BTN_HOVER: Color = Color::RGB(69, 78, 96);
 const DIVIDER: Color = Color::RGB(56, 63, 79);
 const FG: Color = Color::RGB(242, 245, 250);
 const SUB: Color = Color::RGB(183, 194, 211);
+const DISABLED_FG: Color = Color::RGB(157, 164, 181);
+const WARN: Color = Color::RGB(255, 169, 144);
 const MINT: Color = Color::RGB(106, 232, 197);
+const MINT_HOVER: Color = Color::RGB(163, 251, 225);
 
 fn sdl(e: String) -> anyhow::Error {
     anyhow!(e)
@@ -47,6 +51,10 @@ fn button_text(b: Button, c: &WindowCanvas, p: &Player) -> (&'static str, &'stat
                 ("Start", "Space")
             }
         }
+        Button::View => match p.view {
+            ViewMode::Screen => ("Library", "Alt+L"),
+            ViewMode::Library => ("Screen", "Alt+L"),
+        },
         Button::Restart => ("Restart", "F5"),
         Button::Profile => (
             if p.profile == Profile::Lite {
@@ -55,6 +63,15 @@ fn button_text(b: Button, c: &WindowCanvas, p: &Player) -> (&'static str, &'stat
                 "Use Lite"
             },
             "P",
+        ),
+        Button::Graphics => (p.preset.label(), "G"),
+        Button::Cpu => (
+            match p.cpu {
+                resources::CpuProfile::Eco => "CPU Eco",
+                resources::CpuProfile::Balanced => "CPU Bal",
+                resources::CpuProfile::Performance => "CPU Perf",
+            },
+            "U",
         ),
         Button::Fullscreen => (
             if c.window().fullscreen_state() == FullscreenType::Off {
@@ -67,6 +84,7 @@ fn button_text(b: Button, c: &WindowCanvas, p: &Player) -> (&'static str, &'stat
         Button::Home => ("Home", "Alt+H"),
         Button::Back => ("Back", "Alt+B"),
         Button::Recents => ("Recents", "Alt+R"),
+        Button::Shot => ("Shot", "Alt+C"),
     }
 }
 
@@ -80,22 +98,23 @@ fn controls(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Resul
     if p.is_android() {
         fill(
             c,
-            Rect::new(right + 12, TOP as i32 + 242, SIDE - 24, 1),
+            Rect::new(right + 12, TOP as i32 + 347, SIDE - 24, 1),
             DIVIDER,
         )?;
     }
+    let android = p.is_android();
     for &b in p.buttons() {
         let active = p.enabled(b);
-        let r = l.button(b);
+        let r = l.button_for(b, android);
         let (name, key) = button_text(b, c, p);
         let primary = b == Button::Power;
         let over = p.hover == Some(b);
         let bg = match (primary, over, active) {
-            (true, true, _) => Color::RGB(163, 251, 225),
+            (true, true, _) => MINT_HOVER,
             (true, false, _) => MINT,
             (_, _, false) => PANEL,
-            (_, true, _) => Color::RGB(69, 78, 96),
-            _ => Color::RGB(45, 51, 65),
+            (_, true, _) => BTN_HOVER,
+            _ => BTN_BG,
         };
         fill(c, r, bg)?;
         if p.focus == Some(b) {
@@ -113,10 +132,10 @@ fn controls(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Resul
         } else if active {
             FG
         } else {
-            Color::RGB(157, 164, 181)
+            DISABLED_FG
         };
-        t.label(c, name, (r.x() + 9, r.y() + 12), 14, 98, fg)?;
-        let key_w = if key.len() >= 5 { 49 } else { 34 };
+        t.label(c, name, (r.x() + 9, r.y() + 12), 14, 96, fg)?;
+        let key_w = if key.len() >= 5 { 49 } else { 32 };
         t.label(
             c,
             key,
@@ -130,6 +149,9 @@ fn controls(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Resul
 }
 
 fn viewport(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Result<()> {
+    if p.is_android() && p.view == ViewMode::Library {
+        return paint_library(c, t, p, l);
+    }
     let v = l.viewport;
     if let Some(frame) = &p.android_frame {
         let screen = t.screen(frame.width, frame.height, PixelFormatEnum::ABGR8888)?;
@@ -177,12 +199,13 @@ fn viewport(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Resul
         t.label(
             c,
             &format!(
-                "{:?}: {} MiB guest, {}x{}, {} fps cap",
+                "{:?}: {} MiB guest, {}x{}, {} fps cap, CPU {}",
                 p.profile,
                 session.spec.mib,
                 session.spec.width,
                 session.spec.height,
-                session.spec.fps
+                session.spec.fps,
+                p.cpu.label(),
             ),
             (x, y + 84),
             13,
@@ -213,44 +236,24 @@ fn viewport(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Resul
         )
     };
     t.label(c, title, (x, y), 29, width, FG)?;
-    let color = if p.error.is_some() {
-        Color::RGB(255, 169, 144)
-    } else {
-        SUB
-    };
+    let color = if p.error.is_some() { WARN } else { SUB };
     for (i, line) in t.lines(body, 15, width).iter().take(5).enumerate() {
         t.label(c, line, (x, y + 48 + i as i32 * 21), 15, width, color)?;
     }
-    if p.error.is_none() {
-        if p.is_android() {
-            let (w, h) = p.geometry();
-            let note = if p.profile == Profile::Lite {
-                format!(
-                    "Lite: 1536 MiB guest, {w}x{h} @ {} fps. Target slots: Magic Chess: Go Go, Seven Knights Idle Adventure",
-                    p.fps_cap()
-                )
-            } else {
-                format!(
-                    "General: 2048 MiB guest, {w}x{h} @ {} fps. Base image stays read-only via CoW overlay",
-                    p.fps_cap()
-                )
-            };
-            t.label(c, &note, (x, y + 88), 13, width, SUB)?;
-        } else if p.profile == Profile::Lite {
-            t.label(
-                c,
-                "Planned: Magic Chess: Go Go and Seven Knights Idle Adventure",
-                (x, y + 88),
-                13,
-                width,
-                SUB,
-            )?;
-        }
+    if p.error.is_none() && p.profile == Profile::Lite && !p.is_android() {
+        t.label(
+            c,
+            "Lite targets: Magic Chess: Go Go and Seven Knights Idle Adventure",
+            (x, y + 88),
+            13,
+            width,
+            SUB,
+        )?;
     }
     Ok(())
 }
 
-pub(crate) fn paint(c: &mut WindowCanvas, t: &mut Text, p: &Player) -> Result<()> {
+pub(crate) fn paint(c: &mut WindowCanvas, t: &mut Text, p: &mut Player) -> Result<()> {
     let l = Layout::new(c.window().size());
     c.set_draw_color(INK);
     c.clear();
@@ -260,7 +263,11 @@ pub(crate) fn paint(c: &mut WindowCanvas, t: &mut Text, p: &Player) -> Result<()
     fill(c, Rect::new(0, 0, l.w, TOP), PANEL)?;
     t.label(c, "FeatherDroid", (18, 13), 21, 160, FG)?;
     let kind = if p.is_android() {
-        "Android 12"
+        if p.data_dir.is_some() {
+            "Android 12 / Persist"
+        } else {
+            "Android 12"
+        }
     } else {
         "Diagnostic"
     };
@@ -278,36 +285,42 @@ pub(crate) fn paint(c: &mut WindowCanvas, t: &mut Text, p: &Player) -> Result<()
     };
     t.label(
         c,
-        &format!("{:?}    /    {kind}    /    {state}", p.profile),
-        (186, 17),
+        &format!("{:?}   /   {kind}   /   {state}", p.profile),
+        (182, 17),
         15,
-        320,
+        360,
         MINT,
     )?;
     let (w, h) = p.geometry();
-    t.label(
-        c,
-        &format!("{w} × {h}    {} Hz cap", p.fps_cap()),
-        (l.w as i32 - 186, 18),
-        14,
-        182,
-        SUB,
-    )?;
+    let cap_text = if p.is_android() {
+        format!("{w} x {h}   {} fps   {}", p.fps_cap(), p.cpu.label())
+    } else {
+        format!("{w} x {h}   {} Hz cap", p.fps_cap())
+    };
+    t.label(c, &cap_text, (l.w as i32 - 224, 18), 14, 214, SUB)?;
     viewport(c, t, p, &l)?;
     controls(c, t, p, &l)?;
+
     let y = l.h.saturating_sub(FOOT) as i32 + 12;
-    let hint = if p.android_ready() {
-        "Click or drag to touch, Alt+H/B/R nav"
-    } else if p.android.is_some() {
-        "Booting Android 12 inside KVM..."
-    } else if p.machine.is_some() {
-        "Click or use arrow keys to move"
+    let hint_w = l.w.saturating_sub(480).max(120);
+    if let Some(notice) = &p.notice {
+        t.label(c, notice, (16, y), 13, hint_w, MINT)?;
     } else {
-        "Press P to change profiles"
-    };
-    t.label(c, hint, (16, y), 13, 280, SUB)?;
-    let mem = format!("Guest {} MiB  /  RSS {}", p.guest_mib(), rss());
-    t.label(c, &mem, (l.w as i32 - 440, y), 13, 270, FG)?;
+        let hint = if p.is_android() && p.view == ViewMode::Library {
+            "Click an app to launch, Alt+L Screen, P/G/U tune"
+        } else if p.android_ready() {
+            "Click or drag to touch, Alt+L Library, Alt+H/B/R nav"
+        } else if p.android.is_some() {
+            "Booting Android 12 inside KVM..."
+        } else if p.machine.is_some() {
+            "Click or use arrow keys to move"
+        } else {
+            "Press P to change profiles"
+        };
+        t.label(c, hint, (16, y), 13, hint_w, SUB)?;
+    }
+    let mem = p.mem_summary().to_owned();
+    t.label(c, &mem, (l.w as i32 - 456, y), 13, 316, FG)?;
     t.label(
         c,
         if c.window().fullscreen_state() == FullscreenType::Off {
@@ -315,9 +328,9 @@ pub(crate) fn paint(c: &mut WindowCanvas, t: &mut Text, p: &Player) -> Result<()
         } else {
             "Esc   Window"
         },
-        (l.w as i32 - 138, y),
+        (l.w as i32 - 130, y),
         13,
-        110,
+        114,
         SUB,
     )?;
     Ok(())
@@ -335,6 +348,9 @@ fn dispatch(action: Action, c: &mut WindowCanvas, p: &mut Player) -> Result<bool
             c.window_mut().set_fullscreen(mode).map_err(sdl)?;
         }
         Action::Press(b) => p.press(b),
+        Action::LaunchIndex(idx) => p.launch_row(idx),
+        Action::StopIndex(idx) => p.stop_row(idx),
+        Action::RefreshApps => p.refresh_apps(),
         Action::Touch(act, x, y) => {
             p.touch_active = act != TouchAction::Up;
             if let Some(s) = &p.android {
@@ -376,6 +392,8 @@ fn android_alt_shortcut(key: Keycode, p: &Player) -> Option<Action> {
         Keycode::H if p.android_ready() => Some(Action::AndroidNav(NavKey::Home)),
         Keycode::B if p.android_ready() => Some(Action::AndroidNav(NavKey::Back)),
         Keycode::R if p.android_ready() => Some(Action::AndroidNav(NavKey::Recents)),
+        Keycode::L => Some(Action::Press(Button::View)),
+        Keycode::C if p.enabled(Button::Shot) => Some(Action::Press(Button::Shot)),
         Keycode::S if p.android.is_some() => Some(Action::Press(Button::Power)),
         _ => None,
     }
@@ -426,7 +444,22 @@ fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
             repeat,
             ..
         } => {
-            if p.android_ready() && p.focus.is_none() {
+            if p.is_android()
+                && p.view == ViewMode::Library
+                && p.focus.is_none()
+                && !p.apps.is_empty()
+            {
+                let max_rows = l.library_max_rows();
+                if key == Keycode::Down {
+                    p.select_library(1, max_rows);
+                    return None;
+                }
+                if key == Keycode::Up {
+                    p.select_library(-1, max_rows);
+                    return None;
+                }
+            }
+            if p.android_ready() && p.view == ViewMode::Screen && p.focus.is_none() {
                 match key {
                     Keycode::Escape => return Some(Action::Quit),
                     Keycode::F5 => return Some(Action::Press(Button::Restart)),
@@ -436,6 +469,10 @@ fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
             }
             p.key(key)
                 .filter(|a| !repeat || matches!(a, Action::Send(_)))
+        }
+        Event::MouseWheel { y, .. } if p.is_android() && p.view == ViewMode::Library => {
+            p.scroll_library(-y, l.library_max_rows());
+            None
         }
         Event::MouseButtonDown {
             mouse_btn: MouseButton::Left,
@@ -464,6 +501,12 @@ fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
                     .map(|(ax, ay)| Action::Touch(TouchAction::Move, ax, ay));
             }
             p.hover = l.hit(x, y, p);
+            p.hover_row = l.hit_library_row(x, y, p);
+            p.hover_refresh = p.is_android()
+                && p.view == ViewMode::Library
+                && p.android_ready()
+                && !p.loading_apps
+                && l.library_refresh_rect().contains_point((x, y));
             None
         }
         Event::Window {
@@ -471,6 +514,8 @@ fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
             ..
         } => {
             p.hover = None;
+            p.hover_row = None;
+            p.hover_refresh = false;
             p.release_inputs();
             None
         }
@@ -479,6 +524,8 @@ fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
             ..
         } => {
             p.hover = None;
+            p.hover_row = None;
+            p.hover_refresh = false;
             None
         }
         _ => None,
@@ -491,12 +538,13 @@ fn run_player(mut player: Player, title: &str) -> Result<()> {
         .video()
         .map_err(sdl)
         .context("Cannot open a display. Check your Wayland or X11 session, or use --check")?;
+    let init_h = if player.is_android() { 680 } else { 640 };
     let mut win = video
-        .window(title, 1126, 640)
+        .window(title, 1126, init_h)
         .position_centered()
         .resizable()
         .build()?;
-    let min_h = if player.is_android() { 540 } else { 440 };
+    let min_h = if player.is_android() { 656 } else { 440 };
     win.set_minimum_size(760, min_h)?;
     let mut c = win.into_canvas().software().build()?;
     let mut pump = s.event_pump().map_err(sdl)?;
@@ -514,7 +562,7 @@ fn run_player(mut player: Player, title: &str) -> Result<()> {
         }
         let now = Instant::now();
         if dirty && now >= next {
-            paint(&mut c, &mut text, &player)?;
+            paint(&mut c, &mut text, &mut player)?;
             c.present();
             next = Instant::now() + Duration::from_secs_f64(1. / f64::from(player.fps_cap()));
             dirty = false;
@@ -545,8 +593,10 @@ fn run_player(mut player: Player, title: &str) -> Result<()> {
         ) {
             break;
         }
-        let hover = player.hover;
-        let focus = player.focus;
+        let hover_any =
+            player.hover.is_some() || player.hover_row.is_some() || player.hover_refresh;
+        let hover = (player.hover, player.hover_row, player.hover_refresh);
+        let focus = (player.focus, player.selected_app, player.scroll_offset);
         let redraw = matches!(
             event,
             Event::Window {
@@ -562,12 +612,17 @@ fn run_player(mut player: Player, title: &str) -> Result<()> {
         {
             break;
         }
-        if hover != player.hover
-            && let Some(cursor) = &cursors[player.hover.is_some() as usize]
+        let now_hover_any =
+            player.hover.is_some() || player.hover_row.is_some() || player.hover_refresh;
+        if hover_any != now_hover_any
+            && let Some(cursor) = &cursors[now_hover_any as usize]
         {
             cursor.set();
         }
-        dirty |= action.is_some() || redraw || focus != player.focus || hover != player.hover;
+        dirty |= action.is_some()
+            || redraw
+            || focus != (player.focus, player.selected_app, player.scroll_offset)
+            || hover != (player.hover, player.hover_row, player.hover_refresh);
     }
     player.stop_vm();
     Ok(())
@@ -577,11 +632,12 @@ pub fn run(profile: Profile) -> Result<()> {
     run_player(Player::new(profile), "FeatherDroid | KVM diagnostic")
 }
 
-pub fn run_android(profile: Profile, kernel: PathBuf, root: PathBuf) -> Result<()> {
-    run_player(
-        Player::new_android(profile, kernel, root),
-        "FeatherDroid | Android 12",
-    )
+pub fn run_android(opts: AndroidLaunchOptions) -> Result<()> {
+    let title = match opts.profile {
+        Profile::Lite => "FeatherDroid Lite | Android 12",
+        Profile::General => "FeatherDroid General | Android 12",
+    };
+    run_player(Player::new_android_with(opts), title)
 }
 
 #[cfg(test)]

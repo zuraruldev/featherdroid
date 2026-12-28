@@ -83,9 +83,10 @@ pub fn android_stream(
     height: u32,
     dpi: u32,
     fps: u32,
+    has_userdata: bool,
 ) -> Result<(File, Vec<u8>)> {
     const ANDROID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/android-init"));
-    let cfg = format!("{width} {height} {dpi} {fps}\n");
+    let cfg = format!("{width} {height} {dpi} {fps} {}\n", u8::from(has_userdata));
     build_archive(
         path,
         false,
