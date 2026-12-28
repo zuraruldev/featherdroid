@@ -61,12 +61,7 @@ pub fn validate(h: setup_header, size: usize, ram: usize, init_size: usize) -> R
     Ok(initrd)
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("cannot open kernel {path:?}"))?;
+fn read_file(file: std::fs::File) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "kernel must be a regular file");
     ensure!(meta.len() <= MAX_BYTES, "bzImage exceeds 128 MiB");
@@ -79,6 +74,14 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn open(path: &Path) -> Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open kernel {path:?}"))
+}
+
 fn e820(addr: u64, size: u64, kind: u32) -> boot_e820_entry {
     boot_e820_entry {
         addr,
@@ -87,8 +90,22 @@ fn e820(addr: u64, size: u64, kind: u32) -> boot_e820_entry {
     }
 }
 
-pub fn load(path: &Path, ram: usize, initrd_bytes: &[u8]) -> Result<GuestMemoryMmap> {
-    let bytes = read(path)?;
+pub fn load(
+    path: &Path,
+    ram: usize,
+    initrd_bytes: &[u8],
+    android: bool,
+) -> Result<GuestMemoryMmap> {
+    load_file(open(path)?, ram, initrd_bytes, android)
+}
+
+pub fn load_file(
+    file: std::fs::File,
+    ram: usize,
+    initrd_bytes: &[u8],
+    android: bool,
+) -> Result<GuestMemoryMmap> {
+    let bytes = read_file(file)?;
     let header = bytes
         .get(HEADER..HEADER + size_of::<setup_header>())
         .and_then(setup_header::from_slice)
@@ -120,7 +137,16 @@ pub fn load(path: &Path, ram: usize, initrd_bytes: &[u8]) -> Result<GuestMemoryM
         e820(1 << 20, ram as u64 - (1 << 20), 1),
     ]);
     mem.write_obj(params, GuestAddress(PARAMS))?;
-    mem.write_slice(CMD, GuestAddress(COMMAND))?;
+    let cmd = if android {
+        b"console=ttyS0,115200n8 rdinit=/init loglevel=6 acpi=off pci=off noapic i8042.nokbd i8042.noaux panic=-1 androidboot.hardware=redroid androidboot.use_memfd=1\0".as_slice()
+    } else {
+        CMD
+    };
+    ensure!(
+        cmd.len() - 1 <= hdr.cmdline_size as usize,
+        "command line exceeds kernel limit"
+    );
+    mem.write_slice(cmd, GuestAddress(COMMAND))?;
     mem.write_slice(initrd_bytes, GuestAddress(initrd))?;
     // The Linux 32-bit entry protocol requires flat code/data at 0x10/0x18.
     mem.write_obj(0x00cf_9b00_0000_ffff_u64, GuestAddress(GDT + 16))?;

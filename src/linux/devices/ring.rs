@@ -63,8 +63,15 @@ pub fn pop(q: &mut Queue, mem: &GuestMemoryMmap) -> Result<Option<Request>> {
         let len = d.len() as usize;
         ensure!(d.flags() & !3 == 0 && len > 0, "invalid direct descriptor");
         ensure!(
-            req.capacity + req.input.len() + len <= MAX_REQUEST && mem.check_range(d.addr(), len),
-            "descriptor outside request bounds"
+            req.capacity
+                .checked_add(req.input.len())
+                .and_then(|n| n.checked_add(len))
+                .is_some_and(|n| n <= MAX_REQUEST)
+                && mem.check_range(d.addr(), len),
+            "descriptor outside request bounds: addr={:?}, len={len}, in={}, out={}",
+            d.addr(),
+            req.input.len(),
+            req.capacity
         );
         if d.is_write_only() {
             req.output.push(d);

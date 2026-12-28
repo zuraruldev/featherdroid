@@ -4,3 +4,5 @@
 /.superpowers/
 
 *.img
+/upstream.tar
+/root.tar.gz

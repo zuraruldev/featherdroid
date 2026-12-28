@@ -107,3 +107,40 @@ fn serial_requires_kernel_then_exact_line_and_limits_output() {
             .is_err()
     );
 }
+
+#[test]
+fn android_needs_ordered_guest_evidence() {
+    let mut non_android = serial::Log::default();
+    writeln!(non_android, "FEATHERDROID_RELEASE 6.18.1").unwrap();
+    writeln!(non_android, "FEATHERDROID_RELEASE spoofed").unwrap();
+    writeln!(non_android, "FD_ANDROID_FAILED").unwrap();
+    writeln!(non_android, "FD_ANDROID_RELEASE 12").unwrap();
+    writeln!(non_android, "FD_ANDROID_BOOT 1").unwrap();
+    writeln!(non_android, "FD_ANDROID_PACKAGE android").unwrap();
+    assert_eq!(non_android.version.as_deref(), Some("6.18.1"));
+    assert!(!non_android.android_ready());
+
+    let mut log = serial::Log::android();
+    for line in [
+        "FEATHERDROID_RELEASE 6.18",
+        "FEATHERDROID_READY pid=1",
+        "FD_ANDROID_PACKAGE android",
+        "FD_ANDROID_BOOT 1",
+        "FD_ANDROID_RELEASE 12",
+        "FD_ANDROID_BOOT 0",
+        "FD_ANDROID_BOOT 1",
+        "FD_ANDROID_PACKAGE android",
+        "cmdline FD_ANDROID_BOOT 1",
+    ] {
+        writeln!(log, "{line}").unwrap();
+        assert!(!log.android_ready());
+    }
+    log.write_all(b"FD_ANDROID_RELEASE 12\r\nFD_ANDROID_BOOT 1\r\nFD_ANDROID_PACKAGE android\r")
+        .unwrap();
+    assert!(!log.android_ready());
+    log.write_all(b"\n").unwrap();
+    assert!(log.android_ready());
+
+    let mut failed = serial::Log::android();
+    assert!(writeln!(failed, "FD_ANDROID_FAILED").is_err());
+}

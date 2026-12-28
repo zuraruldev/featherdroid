@@ -10,7 +10,7 @@ const DRIVER_OK: u32 = 4;
 const MAX_QUEUE: u16 = 128;
 #[derive(Clone, Copy)]
 pub enum Kind {
-    Block { readonly: bool },
+    Block { readonly: bool, size: u64 },
     Network,
     Keyboard,
 }
@@ -18,7 +18,9 @@ impl Kind {
     fn features(self) -> u64 {
         VERSION_1
             | match self {
-                Self::Block { readonly } => (1 << 9) | (u64::from(readonly) << 5),
+                Self::Block { readonly, .. } => {
+                    (1 << 9) | (1 << 2) | (1 << 1) | (u64::from(readonly) << 5)
+                }
                 Self::Network => 1 << 5,
                 Self::Keyboard => 0,
             }
@@ -85,8 +87,11 @@ impl Transport {
     fn config(&self) -> [u8; 136] {
         let mut cfg = [0; 136];
         match self.kind {
-            Kind::Block { .. } => {
-                cfg[..8].copy_from_slice(&(disk::SIZE / disk::SECTOR).to_le_bytes())
+            Kind::Block { size, .. } => {
+                cfg[..8].copy_from_slice(&(size / disk::SECTOR).to_le_bytes());
+                // Limit Linux read-ahead to four 128 KiB segments plus header/status.
+                cfg[8..12].copy_from_slice(&(128u32 * 1024).to_le_bytes());
+                cfg[12..16].copy_from_slice(&4u32.to_le_bytes());
             }
             Kind::Network => cfg[..6].copy_from_slice(&packet::MAC),
             Kind::Keyboard => {

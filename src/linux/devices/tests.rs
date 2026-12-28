@@ -16,8 +16,8 @@ fn protects_existing_disks_and_symlinks() {
 }
 #[test]
 fn sector_and_frame_bounds() {
-    assert_eq!(disk::offset(1, 512), Some(512));
-    assert_eq!(disk::offset(16383, 512), Some(disk::SIZE - 512));
+    assert_eq!(disk::offset(1, 512, disk::SIZE), Some(512));
+    assert_eq!(disk::offset(16383, 512, disk::SIZE), Some(disk::SIZE - 512));
     for (sector, len) in [
         (0, 0),
         (3, 511),
@@ -25,7 +25,7 @@ fn sector_and_frame_bounds() {
         (u64::MAX, 512),
         (16383, 1024),
     ] {
-        assert_eq!(disk::offset(sector, len), None);
+        assert_eq!(disk::offset(sector, len, disk::SIZE), None);
     }
     assert!(packet::reply(&[0; 12]).is_none());
     assert!(packet::reply(&[0; 2000]).is_none());
@@ -41,7 +41,10 @@ fn sector_and_frame_bounds() {
 #[test]
 fn mmio_features_queue_setup_and_reset() -> Result<()> {
     let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)])?;
-    let mut d = Transport::new(Kind::Block { readonly: false })?;
+    let mut d = Transport::new(Kind::Block {
+        readonly: false,
+        size: disk::SIZE,
+    })?;
     assert_eq!(d.register(VIRTIO_MMIO_MAGIC_VALUE), 0x74726976);
     assert_eq!(d.register(VIRTIO_MMIO_DEVICE_ID), 2);
     assert_eq!(d.register(VIRTIO_MMIO_VERSION), 2);
@@ -112,7 +115,12 @@ fn readonly_and_out_of_range_writes_preserve_disk_and_report_ioerr() -> Result<(
         let mut q = queue_with(&mem, &desc)?;
         mem.write_obj(sector, GuestAddress(0x4008))?;
         mem.write_obj(255u8, GuestAddress(0x6000))?;
-        assert!(disk::service(&disk, readonly, &mut q, &mem)?);
+        assert!(disk::service(
+            &mut Backing::direct(&disk)?,
+            readonly,
+            &mut q,
+            &mem
+        )?);
         assert_eq!(q.next_used(), 1);
         assert_eq!(mem.read_obj::<u8>(GuestAddress(0x6000))?, status);
         let mut data = [0; 512];
@@ -139,5 +147,58 @@ fn input_and_network_config_are_bounded() -> Result<()> {
     let mut addr = [0; 6];
     net.read(256, &mut addr);
     assert_eq!(addr, packet::MAC);
+    Ok(())
+}
+
+#[test]
+fn android_cow_keeps_source_unchanged_and_enforces_capacity() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let base = tempfile::tempfile()?;
+    base.set_len(32 << 20)?;
+    base.write_all_at(&[42; 8192], 16 << 20)?;
+    let mut disk = Backing::overlay_with_cap(&base, 3)?;
+    // Partial write spanning two pages
+    disk.write((16 << 20) + 3584, &[17; 1024])?;
+    // Second partial write on already-dirty page preserves earlier bytes
+    disk.write((16 << 20) + 3584, &[23; 512])?;
+    let mut got = [0; 8192];
+    disk.read(16 << 20, &mut got)?;
+    assert_eq!(got[..3584], [42; 3584]);
+    assert_eq!(got[3584..4096], [23; 512]);
+    assert_eq!(got[4096..4608], [17; 512]);
+    assert_eq!(got[4608..], [42; 3584]);
+    // Full aligned page write (3rd dirty page, at cap) + flush
+    disk.write(0, &[99; 4096])?;
+    disk.flush()?;
+    let mut page = [0; 4096];
+    disk.read(0, &mut page)?;
+    assert_eq!(page, [99; 4096]);
+    // 4th distinct dirty page exceeds overlay cap; rewriting dirty page 0 still works
+    assert!(disk.write(4096, &[1; 512]).is_err());
+    disk.write(0, &[88; 512])?;
+    // Out-of-bounds read/write rejected
+    assert!(disk.write((32 << 20) - 512, &[1; 1024]).is_err());
+    assert!(disk.write(u64::MAX, &[0; 512]).is_err());
+    assert!(disk.read((32 << 20) - 512, &mut got[..1024]).is_err());
+    assert!(disk.read(u64::MAX, &mut got[..512]).is_err());
+    // Base image never modified
+    base.read_exact_at(&mut got, 16 << 20)?;
+    assert_eq!(got, [42; 8192]);
+    base.read_exact_at(&mut page, 0)?;
+    assert_eq!(page, [0; 4096]);
+    Ok(())
+}
+#[test]
+fn block_advertises_a_transfer_that_fits_the_queue() -> Result<()> {
+    let d = Transport::new(Kind::Block {
+        readonly: false,
+        size: 4 << 30,
+    })?;
+    assert_eq!(d.register(VIRTIO_MMIO_DEVICE_FEATURES) & 6, 6);
+    let mut cfg = [0u8; 16];
+    d.read(VIRTIO_MMIO_CONFIG, &mut cfg);
+    assert_eq!(u64::from_le_bytes(cfg[..8].try_into()?), 8388608);
+    assert_eq!(u32::from_le_bytes(cfg[8..12].try_into()?), 128 * 1024);
+    assert_eq!(u32::from_le_bytes(cfg[12..16].try_into()?), 4);
     Ok(())
 }

@@ -1,8 +1,9 @@
+use super::backing::Backing;
 use super::ring;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{File, OpenOptions},
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 use virtio_bindings::virtio_blk::*;
@@ -27,13 +28,13 @@ pub fn create(path: Option<&Path>) -> Result<File> {
     f.set_len(SIZE)?;
     Ok(f)
 }
-pub fn offset(sector: u64, len: usize) -> Option<u64> {
+pub fn offset(sector: u64, len: usize, size: u64) -> Option<u64> {
     let pos = sector.checked_mul(SECTOR)?;
-    (len != 0 && (len as u64).is_multiple_of(SECTOR) && pos.checked_add(len as u64)? <= SIZE)
+    (len != 0 && (len as u64).is_multiple_of(SECTOR) && pos.checked_add(len as u64)? <= size)
         .then_some(pos)
 }
 fn transfer(
-    file: &File,
+    file: &mut Backing,
     readonly: bool,
     req: &ring::Request,
 ) -> Result<std::result::Result<Vec<u8>, u8>> {
@@ -46,22 +47,22 @@ fn transfer(
     let payload = &req.input[16..];
     let mut response = match op {
         VIRTIO_BLK_T_IN if payload.is_empty() => {
-            let Some(pos) = offset(sector, req.capacity - 1) else {
+            let Some(pos) = offset(sector, req.capacity - 1, file.size()) else {
                 return Ok(bad);
             };
             let mut data = vec![0; req.capacity - 1];
-            file.read_exact_at(&mut data, pos)?;
+            file.read(pos, &mut data)?;
             data
         }
         VIRTIO_BLK_T_OUT if !readonly && req.capacity == 1 => {
-            let Some(pos) = offset(sector, payload.len()) else {
+            let Some(pos) = offset(sector, payload.len(), file.size()) else {
                 return Ok(bad);
             };
-            file.write_all_at(payload, pos)?;
+            file.write(pos, payload)?;
             vec![]
         }
         VIRTIO_BLK_T_FLUSH if req.capacity == 1 && payload.is_empty() => {
-            file.sync_data()?;
+            file.flush()?;
             vec![]
         }
         VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_FLUSH => return Ok(bad),
@@ -70,7 +71,12 @@ fn transfer(
     response.push(VIRTIO_BLK_S_OK as u8);
     Ok(Ok(response))
 }
-pub fn service(file: &File, readonly: bool, q: &mut Queue, mem: &GuestMemoryMmap) -> Result<bool> {
+pub fn service(
+    file: &mut Backing,
+    readonly: bool,
+    q: &mut Queue,
+    mem: &GuestMemoryMmap,
+) -> Result<bool> {
     let mut done = false;
     for _ in 0..q.size() {
         let Some(req) = ring::pop(q, mem)? else { break };

@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use cpio::newc::{Builder, trailer};
 use std::{
-    fs::OpenOptions,
-    io::{Read, Write},
+    fs::{File, OpenOptions},
+    io::{ErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 const INIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/devices-init"));
 const DRIVERS: [&str; 5] = [
@@ -13,6 +13,30 @@ const DRIVERS: [&str; 5] = [
     "drivers/net/virtio_net.ko.zst",
     "drivers/virtio/virtio_input.ko.zst",
     "drivers/virtio/virtio_mmio.ko.zst",
+];
+const ANDROID_DRIVERS: [&str; 22] = [
+    "drivers/virtio/virtio_mmio.ko.zst",
+    "drivers/block/loop.ko.zst",
+    "drivers/net/dummy.ko.zst",
+    "net/xfrm/xfrm_algo.ko.zst",
+    "net/xfrm/xfrm_user.ko.zst",
+    "net/ipv4/inet_diag.ko.zst",
+    "net/ipv4/tcp_diag.ko.zst",
+    "net/ipv4/udp_diag.ko.zst",
+    "net/netfilter/nfnetlink_log.ko.zst",
+    "net/netfilter/x_tables.ko.zst",
+    "net/ipv4/netfilter/ip_tables.ko.zst",
+    "net/ipv6/netfilter/ip6_tables.ko.zst",
+    "net/ipv4/netfilter/iptable_filter.ko.zst",
+    "net/ipv6/netfilter/ip6table_filter.ko.zst",
+    "net/ipv4/netfilter/iptable_mangle.ko.zst",
+    "net/ipv6/netfilter/ip6table_mangle.ko.zst",
+    "net/ipv4/netfilter/iptable_raw.ko.zst",
+    "net/ipv6/netfilter/ip6table_raw.ko.zst",
+    "net/netfilter/xt_owner.ko.zst",
+    "net/netfilter/xt_bpf.ko.zst",
+    "net/netfilter/xt_mark.ko.zst",
+    "net/netfilter/xt_tcpudp.ko.zst",
 ];
 const MAX_MODULE: u64 = 4 << 20;
 fn append(archive: &mut Vec<u8>, name: &str, bytes: &[u8], mode: u32) -> Result<()> {
@@ -24,13 +48,60 @@ fn append(archive: &mut Vec<u8>, name: &str, bytes: &[u8], mode: u32) -> Result<
     out.finish()?;
     Ok(())
 }
-pub fn build(path: &Path, verify: bool) -> Result<Vec<u8>> {
+fn open_package(path: &Path) -> Result<(PathBuf, File)> {
     let kernel = path.canonicalize()?;
     let dir = kernel.parent().context("kernel package not found")?;
     ensure!(
         dir.parent() == Some(Path::new("/usr/lib/modules")) && kernel.ends_with("vmlinuz"),
-        "device check needs /usr/lib/modules/<version>/vmlinuz with matching Arch drivers"
+        "requires /usr/lib/modules/<version>/vmlinuz with matching Arch drivers"
     );
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(&kernel)
+        .with_context(|| format!("cannot open kernel {kernel:?}"))?;
+    Ok((dir.to_owned(), file))
+}
+pub fn build(path: &Path, verify: bool) -> Result<(File, Vec<u8>)> {
+    build_archive(path, verify, INIT, &[], &DRIVERS)
+}
+pub fn android(path: &Path) -> Result<(File, Vec<u8>)> {
+    const ANDROID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/android-init"));
+    build_archive(
+        path,
+        false,
+        ANDROID,
+        &["net/netfilter/nfnetlink.ko.zst"],
+        &ANDROID_DRIVERS,
+    )
+}
+fn read_module(dir: &Path, driver: &str, required: bool) -> Result<Option<Vec<u8>>> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(dir.join("kernel").join(driver));
+    let file = match opened {
+        Ok(f) => f,
+        Err(e) if !required && e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("missing guest module {driver}")),
+    };
+    ensure!(file.metadata()?.is_file(), "invalid module file");
+    let mut data = Vec::new();
+    file.take(MAX_MODULE + 1).read_to_end(&mut data)?;
+    ensure!(
+        !data.is_empty() && data.len() as u64 <= MAX_MODULE,
+        "invalid module size"
+    );
+    Ok(Some(data))
+}
+fn build_archive(
+    path: &Path,
+    verify: bool,
+    init: &[u8],
+    optional_prefix: &[&str],
+    drivers: &[&str],
+) -> Result<(File, Vec<u8>)> {
+    let (dir, kernel) = open_package(path)?;
     let mut archive = Vec::new();
     for name in ["dev", "sys", "proc"] {
         append(&mut archive, name, &[], 0o40755)?;
@@ -42,30 +113,25 @@ pub fn build(path: &Path, verify: bool) -> Result<Vec<u8>> {
         .rdev_minor(1)
         .write(&mut archive, 0)
         .finish()?;
-    append(&mut archive, "init", INIT, 0o100755)?;
+    append(&mut archive, "init", init, 0o100755)?;
     if verify {
         append(&mut archive, "verify", &[], 0o100400)?;
     }
-    for driver in DRIVERS {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(dir.join("kernel").join(driver))
-            .with_context(|| format!("missing guest module {driver}"))?;
-        ensure!(file.metadata()?.is_file(), "invalid module file");
-        let mut data = Vec::new();
-        file.take(MAX_MODULE + 1).read_to_end(&mut data)?;
-        ensure!(
-            !data.is_empty() && data.len() as u64 <= MAX_MODULE,
-            "invalid module size"
-        );
-        append(
-            &mut archive,
-            driver.rsplit('/').next().unwrap_or(driver),
-            &data,
-            0o100400,
-        )?;
+    let mut modules = String::new();
+    for (driver, required) in optional_prefix
+        .iter()
+        .map(|&d| (d, false))
+        .chain(drivers.iter().map(|&d| (d, true)))
+    {
+        let Some(data) = read_module(&dir, driver, required)? else {
+            continue;
+        };
+        let filename = driver.rsplit('/').next().unwrap_or(driver);
+        modules.push_str(filename.strip_suffix(".ko.zst").unwrap_or(filename));
+        modules.push('\n');
+        append(&mut archive, filename, &data, 0o100400)?;
     }
+    append(&mut archive, "modules", modules.as_bytes(), 0o100400)?;
     trailer(&mut archive)?;
-    Ok(archive)
+    Ok((kernel, archive))
 }

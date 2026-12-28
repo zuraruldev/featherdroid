@@ -7,12 +7,13 @@ mod text;
 use anyhow::{Result, bail, ensure};
 use featherdroid::{Input, Machine, Profile};
 
-const USAGE: &str = "featherdroid [--general | --lite] [--check | --linux-check PATH | --devices-check PATH [--disk NEW_PATH]]\n  --check              Test the diagnostic framebuffer and input without a window.\n  --linux-check PATH   Boot a trusted local x86-64 bzImage to PID 1 and exit.\n  --devices-check PATH Verify disk, isolated Ethernet and keyboard using two Arch guest boots.\n  --disk NEW_PATH      Preserve the fresh 8 MiB test image; never overwrites files.";
+const USAGE: &str = "featherdroid [--general | --lite] [--check | --linux-check PATH | --devices-check PATH [--disk NEW_PATH] | --android-check KERNEL ROOTFS]\n  --check              Test the diagnostic framebuffer and input without a window.\n  --linux-check PATH   Boot a trusted local x86-64 bzImage to PID 1 and exit.\n  --android-check KERNEL ROOTFS   Check Android 12 on a trusted ReDroid ext4 image.\n  --devices-check PATH Verify disk, isolated Ethernet and keyboard using two Arch guest boots.\n  --disk NEW_PATH      Preserve the fresh 8 MiB test image; never overwrites files.";
 #[derive(Debug, PartialEq, Eq)]
 enum Mode<'a> {
     Window,
     Diagnostic,
     Linux(&'a str),
+    Android(&'a str, &'a str),
     Devices(&'a str, Option<&'a str>),
 }
 fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
@@ -29,8 +30,20 @@ fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
                     Profile::General
                 })
             }
-            "--check" | "--linux-check" | "--devices-check" if mode != Mode::Window => {
+            "--check" | "--linux-check" | "--devices-check" | "--android-check"
+                if mode != Mode::Window =>
+            {
                 bail!("conflicting checks\n{USAGE}")
+            }
+            "--android-check" => {
+                let mut next = || {
+                    args.next()
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("--android-check requires KERNEL and ROOTFS")
+                        })
+                };
+                mode = Mode::Android(next()?, next()?);
             }
             "--check" => mode = Mode::Diagnostic,
             "--linux-check" | "--devices-check" => {
@@ -98,9 +111,14 @@ fn main() -> Result<()> {
     }
     let (profile, probe) = options(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     match probe {
+        Mode::Android(kernel, root) => {
+            linux::check(profile, kernel, linux::Check::Android(root.into()))
+        }
         Mode::Window => display::run(profile),
         Mode::Diagnostic => check(profile),
-        Mode::Linux(path) => linux::check(profile, path, false, None),
-        Mode::Devices(path, disk) => linux::check(profile, path, true, disk),
+        Mode::Linux(path) => linux::check(profile, path, linux::Check::Kernel),
+        Mode::Devices(path, disk) => {
+            linux::check(profile, path, linux::Check::Devices(disk.map(Into::into)))
+        }
     }
 }

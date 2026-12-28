@@ -13,15 +13,38 @@ pub struct Log {
     pub version: Option<String>,
     success: bool,
     pub stage: u8,
+    android: bool,
+    android_stage: u8,
 }
 impl Log {
+    pub fn android() -> Self {
+        Self {
+            android: true,
+            ..Self::default()
+        }
+    }
     pub fn ready(&self) -> bool {
         self.success
+    }
+    pub fn android_ready(&self) -> bool {
+        self.android && self.android_stage == 3
     }
     fn finish_line(&mut self) -> io::Result<()> {
         let raw = &self.bytes[self.start..self.bytes.len() - 1];
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         self.start = self.bytes.len();
+        if self.android {
+            self.android_stage = match (self.android_stage, line) {
+                (0, b"FD_ANDROID_RELEASE 12") => 1,
+                (1, b"FD_ANDROID_BOOT 1") => 2,
+                (2, b"FD_ANDROID_PACKAGE android") => 3,
+                (_, line) if line.starts_with(b"FD_ANDROID_") => 0,
+                (stage, _) => stage,
+            };
+            if line == b"FD_ANDROID_FAILED" {
+                return Err(io::Error::other("Android guest startup failed"));
+            }
+        }
         self.stage = match (self.stage, line) {
             (0, b"FD_DISK_OK") => 1,
             (1, b"FD_NET_OK") => 2,
@@ -36,7 +59,8 @@ impl Log {
         if text.contains("Kernel panic") || text.contains("panicked at") {
             return Err(io::Error::other("guest kernel panic"));
         }
-        if let Some(version) = text.strip_prefix("FEATHERDROID_RELEASE ")
+        if self.version.is_none()
+            && let Some(version) = text.strip_prefix("FEATHERDROID_RELEASE ")
             && (1..=64).contains(&version.len())
             && version.bytes().all(|b| b.is_ascii_graphic())
         {
@@ -81,9 +105,14 @@ impl Trigger for Irq {
     }
 }
 pub type Console = Serial<Irq, NoEvents, Log>;
-pub fn attach(vm: &VmFd) -> Result<Console> {
+pub fn attach(vm: &VmFd, android: bool) -> Result<Console> {
     let irq = EventFd::new(libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)?;
     vm.register_irqfd(&irq, 4)
         .context("register COM1 interrupt")?;
-    Ok(Serial::new(Irq(irq), Log::default()))
+    let log = if android {
+        Log::android()
+    } else {
+        Log::default()
+    };
+    Ok(Serial::new(Irq(irq), log))
 }

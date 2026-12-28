@@ -1,6 +1,6 @@
 # FeatherDroid
 
-FeatherDroid is a Rust desktop player for Linux x86-64 built directly on KVM. Version 0.3.0 boots **real Linux guests** to test virtual storage, isolated Ethernet and keyboard input. The desktop window still runs the interactive x86 diagnostic. It does not boot Android. It does not install APKs or run games yet. It uses neither Waydroid nor a separate emulator process.
+FeatherDroid is a Rust player for Linux x86-64 built directly on KVM. Version 0.4.0 boots **Android 12 headlessly** and checks the package manager. The desktop window still runs the interactive x86 diagnostic. The Android check exits after verification. It does not display Android, install APKs or run games.
 
 ## Try it
 
@@ -21,6 +21,49 @@ Press **Space** to boot. The guest draws the landscape and crosshair. Click the 
 | Fullscreen | F11 |
 | Leave fullscreen, otherwise quit | Esc |
 | Move focus and activate | Tab, Shift+Tab, Enter |
+
+## Boot Android 12 without a window
+
+The [guest bootstrap](guest/android.rs) starts the upstream [ReDroid](https://github.com/remote-android/redroid-doc) Android 12 64-bit userspace inside FeatherDroid's VM. Docker is only an image download/export tool. No privileged container, QEMU, Waydroid, host ADB port, host filesystem mount or guest internet connection is required. The `qemu=1` init argument is part of the upstream image's entry point, not a QEMU invocation.
+
+Use only trusted inputs. The guest must use a packaged Arch x86-64 kernel at `/usr/lib/modules/<release>/vmlinuz` with binderfs, ext4, VirtIO block, compressed module support and the [matching modules](src/linux/devices/archive.rs). The guest loads its own modules, including those required by Android's network service even on an isolated system. The command does not load host modules. Kernel and filesystem header checks are not authentication. This is a development image, not a security boundary for hostile inputs.
+
+### Prepare the image once
+
+The following Bash commands use Docker with Linux/amd64 export support, GNU tar, SHA-256 tools and `mke2fs` with tarball support. Allow several GiB for Docker's cache, the archives and a sparse 4 GiB filesystem. Run from the project root, in a fresh directory for each preparation. These files stay under the ignored build directory and will be removed by `cargo clean`. To keep the image longer, store it privately outside the repository.
+
+```bash
+(
+  set -eu
+  umask 077
+  mkdir -p target
+  mkdir target/android
+  cd target/android
+  ref=redroid/redroid@sha256:a6c464bbedcf1dcb67dbf91f329fbb19bee5b50631f0ca6bda6ed7c41b0e64e2
+  layer=5c010910096953e774cdbb3687e00a315c8d59101fa240b3789d4274db03fe9b
+  docker pull --platform linux/amd64 "$ref"
+  docker image save --platform linux/amd64 "$ref" -o upstream.tar
+  tar -xOf upstream.tar "blobs/sha256/$layer" > root.tar.gz
+  printf '%s  root.tar.gz\n' "$layer" | sha256sum --check
+  mke2fs -q -t ext4 -b 4096 -m 0 -L redroid12 -d root.tar.gz redroid12.img 4G
+)
+```
+
+This recipe is for the pinned single-layer `12.0.0_64only-latest` build only. It preserves file ownership and capabilities without extracting Android files into the host root. The repository contains no Android system image or third-party kernel. Consult the upstream project and component licenses before redistributing an image.
+
+### Run the check
+
+```sh
+ls /usr/lib/modules/*/vmlinuz
+kernel=/usr/lib/modules/6.18.71-2-lts/vmlinuz  # select an installed package
+image=target/android/redroid12.img
+./target/release/featherdroid --lite --android-check "$kernel" "$image"
+./target/release/featherdroid --general --android-check "$kernel" "$image"
+```
+
+One CPU is exposed to Android. Lite allocates 1536 MiB of guest address space and General allocates 2048 MiB. On an 8 GiB Arch laptop (Linux `6.18.71-2-lts` and `7.3.11-arch1-2`), observed peak process RSS during headless boot was ~1536 MiB for Lite and ~1809–1871 MiB for General. The guest uses software rendering. Android sees a writable disk, but the original regular ext4 file is opened read-only. Writes go to a temporary 4 KiB-page overlay capped at 512 MiB of dirty pages and are discarded on exit. Allow space for the overlay in the temporary directory. No login or data persists. Symlinks, non-regular files, non-page-aligned sizes and images larger than 16 GiB are rejected.
+
+Success requires `ro.build.version.release=12`, `sys.boot_completed=1` and an exact `package:android` result from a successful `cmd package list packages android` request inside the guest. The host requires ordered console markers from the bootstrap observer. Only a trusted guest can make those markers meaningful. The check ends the VM after this evidence or fails after at most 180 seconds. The output is not a claim of interactive performance or game compatibility.
 
 ## Boot Linux to userspace
 
@@ -86,15 +129,19 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 # Include hardware tests and render into SDL's test display:
-FEATHERDROID_TEST_KERNEL="$kernel" SDL_VIDEODRIVER=dummy cargo test --locked -- --include-ignored
+FEATHERDROID_TEST_KERNEL="$kernel" FEATHERDROID_ANDROID_IMAGE="$image" \
+  SDL_VIDEODRIVER=dummy cargo test --locked -- --include-ignored
+# Hardware checks without Android assets:
+FEATHERDROID_TEST_KERNEL="$kernel" SDL_VIDEODRIVER=dummy \
+  cargo test --locked -- --include-ignored --skip android_framework_responds
 ```
 
-The ordinary suite excludes live KVM tests. Set `kernel` as above for the full suite. It uses a real KVM vCPU even with the dummy video driver. To capture the window, set `FEATHERDROID_CAPTURE_DIR` to an existing empty directory for the full suite. The desktop test writes three PPM files without overwriting existing files.
+The ordinary suite excludes live KVM tests. Set `kernel` and `image` as above for the full suite. It uses a real KVM vCPU even with the dummy video driver. To capture the window, set `FEATHERDROID_CAPTURE_DIR` to an existing empty directory for the full suite. The desktop test writes three PPM files without overwriting existing files.
 
 ## Scope
 
 The [Rust host](src/machine.rs) boots a single vCPU in 32-bit protected mode and supplies a flat framebuffer. The [diagnostic](guest/diagnostic.S) receives input in registers and yields with `HLT` after each frame. The desktop supports only that fixed, trusted program. It runs synchronously until it yields; this design is not suitable for arbitrary images. The desktop has no attached VirtIO devices, Android graphics stack or GPU acceleration. The desktop uses SDL software rendering.
 
-Next: explore booting an Android system image with compatible virtual devices. General is intended for a broader app library; Lite targets one game at a time, Magic Chess: Go Go or Seven Knights Idle Adventure. Compatibility, logins, ARM translation needs, FPS and RAM savings are unverified.
+Next: connect Android display output and input to the desktop player. General is intended for a broader app library; Lite targets one game at a time, Magic Chess: Go Go or Seven Knights Idle Adventure. Compatibility, logins, ARM translation needs, FPS and RAM savings are unverified.
 
-[Design](docs/superpowers/specs/2026-12-28-featherdroid-design.md) · [First boot](docs/superpowers/plans/2026-12-28-first-boot.md) · [Linux boot](docs/superpowers/plans/2026-12-28-linux-boot.md) · [Device checks](docs/superpowers/plans/2026-12-28-virtio.md)
+[Design](docs/superpowers/specs/2026-12-28-featherdroid-design.md) · [First boot](docs/superpowers/plans/2026-12-28-first-boot.md) · [Linux boot](docs/superpowers/plans/2026-12-28-linux-boot.md) · [Device checks](docs/superpowers/plans/2026-12-28-virtio.md) · [Android boot](docs/superpowers/plans/2026-12-28-android-boot.md)

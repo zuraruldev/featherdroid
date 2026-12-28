@@ -1,4 +1,6 @@
-mod archive;
+pub(super) mod archive;
+mod backing;
+pub(super) use backing::Backing;
 mod disk;
 mod packet;
 mod ring;
@@ -7,7 +9,7 @@ mod tests;
 mod transport;
 use anyhow::{Context, Result, ensure};
 use kvm_ioctls::VmFd;
-use std::fs::File;
+
 use transport::{Kind, Transport};
 use virtio_queue::QueueT;
 use vm_memory::GuestMemoryMmap;
@@ -17,42 +19,58 @@ const IRQS: [u32; 3] = [5, 10, 11];
 pub struct Bus<'a> {
     vm: &'a VmFd,
     mem: &'a GuestMemoryMmap,
-    file: &'a File,
-    devices: [Transport; 3],
+    file: Backing<'a>,
+    devices: Vec<Transport>,
     pub injected: bool,
 }
 impl<'a> Bus<'a> {
     pub fn new(
         vm: &'a VmFd,
         mem: &'a GuestMemoryMmap,
-        file: &'a File,
+        file: Backing<'a>,
         readonly: bool,
     ) -> Result<Self> {
         Ok(Self {
             vm,
             mem,
-            file,
-            devices: [
-                Transport::new(Kind::Block { readonly })?,
+            devices: vec![
+                Transport::new(Kind::Block {
+                    readonly,
+                    size: file.size(),
+                })?,
                 Transport::new(Kind::Network)?,
                 Transport::new(Kind::Keyboard)?,
             ],
+            file,
             injected: false,
         })
     }
-    fn locate(addr: u64) -> Option<(usize, u32)> {
+    pub fn block_only(vm: &'a VmFd, mem: &'a GuestMemoryMmap, file: Backing<'a>) -> Result<Self> {
+        Ok(Self {
+            vm,
+            mem,
+            devices: vec![Transport::new(Kind::Block {
+                readonly: false,
+                size: file.size(),
+            })?],
+            file,
+            injected: false,
+        })
+    }
+    fn locate(&self, addr: u64) -> Option<(usize, u32)> {
         let relative = addr.checked_sub(FIRST)?;
-        (relative < 3 * 4096).then_some(((relative / 4096) as usize, (relative % 4096) as u32))
+        let index = (relative / 4096) as usize;
+        (index < self.devices.len()).then_some((index, (relative % 4096) as u32))
     }
     pub fn read(&self, addr: u64, data: &mut [u8]) {
-        if let Some((i, reg)) = Self::locate(addr) {
+        if let Some((i, reg)) = self.locate(addr) {
             self.devices[i].read(reg, data);
         } else {
             data.fill(0xff);
         }
     }
     pub fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
-        let Some((i, reg)) = Self::locate(addr) else {
+        let Some((i, reg)) = self.locate(addr) else {
             return Ok(());
         };
         let d = &mut self.devices[i];
@@ -60,8 +78,8 @@ impl<'a> Bus<'a> {
             return Ok(());
         };
         let done = match (d.kind, q) {
-            (Kind::Block { readonly }, 0) => {
-                disk::service(self.file, readonly, &mut d.queues[0], self.mem)?
+            (Kind::Block { readonly, .. }, 0) => {
+                disk::service(&mut self.file, readonly, &mut d.queues[0], self.mem)?
             }
             (Kind::Network, 1) => packet::service(&mut d.queues, self.mem)?,
             (Kind::Keyboard, 1) => {
@@ -114,10 +132,15 @@ pub fn probe(
     path: Option<&std::path::Path>,
 ) -> Result<String> {
     use std::os::unix::fs::FileExt;
-    let archive = archive::build(kernel, false)?;
+    let (kernel_file, archive) = archive::build(kernel, false)?;
     let disk = disk::create(path)?;
-    let release =
-        super::boot(kernel, ram, &archive, Some((&disk, false))).context("first device boot")?;
+    let release = super::boot_file(
+        kernel_file,
+        ram,
+        &archive,
+        super::GuestDisk::Probe(Backing::direct(&disk)?, false),
+    )
+    .context("first device boot")?;
     disk.sync_data()?;
     let mut marker = [0; 16];
     disk.read_exact_at(&mut marker, 4096)?;
@@ -125,9 +148,14 @@ pub fn probe(
         &marker == b"FeatherDroidDisk",
         "guest did not persist disk marker"
     );
-    let verify = archive::build(kernel, true)?;
-    let second = super::boot(kernel, ram, &verify, Some((&disk, true)))
-        .context("read-only verification boot")?;
+    let (verify_kernel, verify) = archive::build(kernel, true)?;
+    let second = super::boot_file(
+        verify_kernel,
+        ram,
+        &verify,
+        super::GuestDisk::Probe(Backing::direct(&disk)?, true),
+    )
+    .context("read-only verification boot")?;
     ensure!(release == second, "kernel version changed between boots");
     Ok(release)
 }
