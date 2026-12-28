@@ -108,8 +108,9 @@ fn controls_work_when_stopped() {
     assert!(android.is_android());
     assert_eq!(android.view, ViewMode::Library);
     assert_eq!(android.apps.len(), 2);
-    assert_eq!(android.geometry(), (640, 360));
-    assert_eq!(android.fps_cap(), 15);
+    assert_eq!(android.geometry(), (960, 540));
+    assert_eq!(android.preset, DisplayPreset::Balanced);
+    assert_eq!(android.fps_cap(), 30);
     assert_eq!(android.cpu, CpuProfile::Eco);
     assert!(!android.enabled(Button::Home));
     assert!(!android.enabled(Button::Back));
@@ -120,8 +121,8 @@ fn controls_work_when_stopped() {
     assert!(android.enabled(Button::Cpu));
 
     android.press(Button::Graphics);
-    assert_eq!(android.preset, DisplayPreset::Balanced);
-    assert_eq!(android.geometry(), (960, 540));
+    assert_eq!(android.preset, DisplayPreset::Hd);
+    assert_eq!(android.geometry(), (1280, 720));
     android.press(Button::Cpu);
     assert_eq!(android.cpu, CpuProfile::Balanced);
     android.press(Button::View);
@@ -131,7 +132,8 @@ fn controls_work_when_stopped() {
 
     android.press(Button::Profile);
     assert_eq!(android.profile, Profile::General);
-    assert_eq!(android.geometry(), (960, 540));
+    assert_eq!(android.fps_cap(), 30);
+    assert_eq!(android.geometry(), (1280, 720));
     assert!(android.apps.is_empty());
 
     // Switching from General to Lite clears a startup_launch package disallowed in Lite.

@@ -6,3 +6,7 @@
 *.img
 /upstream.tar
 /root.tar.gz
+
+*.apk
+*.apks
+*.xapk

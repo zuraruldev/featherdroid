@@ -1,10 +1,12 @@
+#[path = "apk.rs"]
+mod apk;
 use super::{
     channel::{
         CommandReply, ConsoleInbox, Frame, HostCommand, NavKey, OP_INSTALL_ABORT, OP_INSTALL_BEGIN,
         OP_INSTALL_CHUNK, OP_INSTALL_COMMIT, OP_LAUNCH_APP, OP_LIST_APPS, OP_NATIVE_BRIDGE,
         OP_STOP_APP, OP_SYNC, OP_UNINSTALL_APP, TouchAction, encode_host,
     },
-    devices::{Backing, Bus, archive},
+    devices::{Backing, Bus, archive, network::Network},
     image, serial, start_cpu,
     storage::{self, UserdataVolume},
 };
@@ -35,7 +37,9 @@ use std::{
 };
 use vm_memory::{GuestAddress, GuestMemoryBackend};
 
-pub use super::session_checks::{app_check, cache_dir, frame_check, save_cache_screenshot};
+pub use super::session_checks::{
+    app_check, cache_dir, frame_check, network_check, save_cache_screenshot,
+};
 #[cfg(test)]
 pub use super::session_checks::{frame_is_non_blank, frames_differ_significantly};
 
@@ -59,6 +63,7 @@ pub struct SessionConfig {
     pub preset: DisplayPreset,
     pub cpu: CpuProfile,
     pub data_dir: Option<PathBuf>,
+    pub network: bool,
 }
 
 #[must_use]
@@ -93,6 +98,7 @@ struct PendingMap {
 
 pub(super) struct Shared {
     stop: AtomicBool,
+    connected: Arc<AtomicBool>,
     // Mutex guarantees worker cannot exit until it clears tid, preventing pthread_kill races.
     tid: Mutex<Option<libc::pthread_t>>,
     frame_seq: AtomicU64,
@@ -118,6 +124,7 @@ struct SessionExitGuard<'a>(&'a Shared);
 impl Drop for SessionExitGuard<'_> {
     fn drop(&mut self) {
         self.0.stop.store(true, Ordering::Release);
+        self.0.connected.store(false, Ordering::Release);
         if let Ok(mut p) = self.0.pending.lock() {
             p.closed = true;
             p.map.clear();
@@ -129,6 +136,7 @@ impl Shared {
     pub(super) fn new() -> Self {
         Self {
             stop: AtomicBool::new(false),
+            connected: Arc::new(AtomicBool::new(false)),
             tid: Mutex::new(None),
             frame_seq: AtomicU64::new(0),
             next_req_id: AtomicU32::new(1),
@@ -337,11 +345,11 @@ fn run_vm(
     userdata_vol: Option<UserdataVolume>,
     initrd: Vec<u8>,
     cfg: AndroidSpec,
-    cpu_profile: CpuProfile,
+    settings: SessionConfig,
     shared: Arc<Shared>,
 ) -> Result<()> {
     unblock_wake_signal()?;
-    cpu_profile.apply_current_thread();
+    settings.cpu.apply_current_thread();
     let ram = cfg.mib << 20;
     let dir = cache_dir();
     let disk = Backing::overlay_in(&root_file, dir.as_deref())
@@ -379,7 +387,15 @@ fn run_vm(
     let mut console = serial::attach_streaming(&vm)?;
     let mut cpu = vm.create_vcpu(0)?;
     start_cpu(&kvm, &cpu)?;
-    let mut bus = Bus::android_stream(&vm, &memory, disk, userdata, cfg.width, cfg.height)?;
+    let net = if settings.network {
+        let wake = Arc::clone(&shared);
+        Some(Network::start(Arc::clone(&shared.connected), move || {
+            wake.kick()
+        })?)
+    } else {
+        None
+    };
+    let mut bus = Bus::android_stream(&vm, &memory, disk, userdata, net, cfg.width, cfg.height)?;
 
     if let Ok(mut st) = shared.state.lock() {
         *st = SessionState::Booting("Booting Linux kernel...".into());
@@ -395,7 +411,7 @@ fn run_vm(
             break Ok(());
         }
         shared.drain_outbound(&mut bus);
-        if let Err(e) = bus.flush_console_rx() {
+        if let Err(e) = bus.flush_console_rx().and_then(|()| bus.flush_network()) {
             break Err(e);
         }
         match cpu.run() {
@@ -446,6 +462,7 @@ pub struct AndroidSession {
     worker: Option<JoinHandle<()>>,
     pub spec: AndroidSpec,
     pub userdata_path: Option<PathBuf>,
+    pub network_enabled: bool,
     pub memory_warning: Option<String>,
     started: Instant,
 }
@@ -529,7 +546,7 @@ impl SessionControl {
         );
         if profile == Profile::Lite {
             for other in games::other_lite_packages(pkg) {
-                let _ = self.stop_app(other);
+                self.stop_app(other)?;
             }
         }
         let reply = self.exec(OP_LAUNCH_APP, pkg.as_bytes(), Duration::from_secs(15))?;
@@ -552,69 +569,6 @@ impl SessionControl {
         let reply = self.exec(OP_UNINSTALL_APP, pkg.as_bytes(), Duration::from_secs(30))?;
         ensure!(reply.ok, "uninstall {pkg} failed: {}", reply.body);
         Ok(reply.body)
-    }
-
-    pub fn install_apk(&self, path: &Path) -> Result<String> {
-        let _guard = self
-            .shared
-            .install_lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("APK install lock poisoned"))?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .with_context(|| format!("cannot open APK {path:?}"))?;
-        let meta = file.metadata()?;
-        ensure!(meta.is_file(), "APK path must be a regular file");
-        let len = meta.len();
-        ensure!(
-            len > 4 && len <= MAX_APK_BYTES,
-            "APK size out of supported range (5 bytes..512 MiB)"
-        );
-        let mut magic = [0u8; 4];
-        file.read_exact(&mut magic)
-            .context("cannot read APK header")?;
-        ensure!(
-            magic == [0x50, 0x4b, 0x03, 0x04],
-            "file is not a valid APK/ZIP archive"
-        );
-        let begin = self.exec(
-            OP_INSTALL_BEGIN,
-            &len.to_le_bytes(),
-            Duration::from_secs(10),
-        )?;
-        ensure!(begin.ok, "APK staging failed: {}", begin.body);
-
-        let result = self.stream_and_commit_apk(&mut file, &magic, len);
-        if result.is_err() {
-            let _ = self.exec(OP_INSTALL_ABORT, &[], Duration::from_secs(3));
-        }
-        result
-    }
-
-    fn stream_and_commit_apk(&self, file: &mut File, magic: &[u8; 4], len: u64) -> Result<String> {
-        let mut buf = vec![0u8; APK_CHUNK_BYTES];
-        buf[..4].copy_from_slice(magic);
-        let rest = file.read(&mut buf[4..])?;
-        let first = 4 + rest;
-        let mut sent = first as u64;
-        let chunk = self.exec(OP_INSTALL_CHUNK, &buf[..first], Duration::from_secs(15))?;
-        ensure!(chunk.ok, "APK transfer failed: {}", chunk.body);
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            sent = sent.saturating_add(n as u64);
-            ensure!(sent <= len, "APK changed size during transfer");
-            let chunk = self.exec(OP_INSTALL_CHUNK, &buf[..n], Duration::from_secs(15))?;
-            ensure!(chunk.ok, "APK transfer failed: {}", chunk.body);
-        }
-        ensure!(sent == len, "short read while streaming APK");
-        let commit = self.exec(OP_INSTALL_COMMIT, &[], Duration::from_secs(90))?;
-        ensure!(commit.ok, "APK install failed: {}", commit.body);
-        Ok(commit.body)
     }
 
     pub fn native_bridge_status(&self) -> Result<String> {
@@ -658,10 +612,11 @@ impl AndroidSession {
             spec.dpi,
             spec.fps,
             userdata_vol.is_some(),
+            cfg.network,
         )?;
         let shared = Arc::new(Shared::new());
         let worker_shared = Arc::clone(&shared);
-        let cpu = cfg.cpu;
+        let network_enabled = cfg.network;
         let worker = thread::Builder::new()
             .name("android-kvm".into())
             .spawn(move || {
@@ -672,7 +627,7 @@ impl AndroidSession {
                     userdata_vol,
                     initrd,
                     spec,
-                    cpu,
+                    cfg,
                     Arc::clone(&worker_shared),
                 );
                 if let Ok(mut st) = worker_shared.state.lock() {
@@ -687,6 +642,7 @@ impl AndroidSession {
             worker: Some(worker),
             spec,
             userdata_path,
+            network_enabled,
             memory_warning,
             started: Instant::now(),
         })
@@ -698,6 +654,10 @@ impl AndroidSession {
     }
 
     #[must_use]
+    pub fn network_connected(&self) -> bool {
+        self.shared.connected.load(Ordering::Acquire)
+    }
+
     pub fn state(&self) -> SessionState {
         self.shared
             .state

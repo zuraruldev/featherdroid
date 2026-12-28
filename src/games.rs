@@ -21,7 +21,7 @@ pub const LITE_GAMES: [GameSlot; 2] = [
     GameSlot {
         name: "Seven Knights Idle Adventure",
         package: "com.netmarble.skiagb",
-        preset: DisplayPreset::Eco,
+        preset: DisplayPreset::Balanced,
         cpu: CpuProfile::Eco,
         guest_mib: 1536,
     },

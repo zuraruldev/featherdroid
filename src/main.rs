@@ -30,7 +30,10 @@ featherdroid [--general | --lite] [MODE] [OPTIONS]
   --devices-check PATH           Verify disk, isolated Ethernet and keyboard using two Arch guest boots.
   --disk NEW_PATH                Preserve the fresh 8 MiB test image; never overwrites files.
   --android-check KERNEL ROOTFS  Check Android 12 headlessly on a trusted ReDroid ext4 image.
+  --player                       Open installed Android with persistent data and the running Arch kernel.
   --android KERNEL ROOTFS        Launch the interactive Android 12 desktop player & game launcher.
+  --offline                      Disable Android internet (desktop uses passt when installed).
+  --android-net-check K R        Test Android DNS and outbound TCP over passt.
   --android-frame-check K R      Verify live Android 12 frames, input and clean stop headlessly.
   --android-app-check K R        Verify persistent storage, app listing, native bridge, APK install/launch.
   --screenshot NEW_PATH          Save the verified Android frame as a P6 PPM; never overwrites files.
@@ -38,7 +41,7 @@ featherdroid [--general | --lite] [MODE] [OPTIONS]
   --data-dir DIR                 Persist /data in DIR/{general,lite}-userdata.img.
   --graphics PRESET              Resolution/FPS preset: eco, balanced, hd, smooth.
   --cpu-profile PROFILE          Guest vCPU scheduling profile: eco, balanced, performance.
-  --apk FILE                     Install an APK file once Android 12 is ready (--android / --android-app-check).
+  --apk FILE_OR_DIR              Install a single APK or directory of splits once Android 12 is ready (--android / --android-app-check).
   --uninstall PACKAGE            Uninstall an Android package once ready (--android-app-check).
   --launch PACKAGE               Launch an Android package once ready (--android / --android-app-check).";
 
@@ -49,8 +52,10 @@ enum Mode<'a> {
     Diagnostic,
     Linux(&'a str),
     AndroidCheck(&'a str, &'a str),
+    Player,
     AndroidWindow(&'a str, &'a str),
     AndroidFrameCheck(&'a str, &'a str, Option<&'a str>),
+    AndroidNetCheck(&'a str, &'a str),
     AndroidAppCheck(&'a str, &'a str),
     Devices(&'a str, Option<&'a str>),
 }
@@ -59,6 +64,7 @@ enum Mode<'a> {
 struct Parsed<'a> {
     profile: Profile,
     mode: Mode<'a>,
+    offline: bool,
     persist: bool,
     data_dir: Option<&'a str>,
     graphics: Option<DisplayPreset>,
@@ -73,6 +79,7 @@ fn options<'a>(args: &[&'a str]) -> Result<Parsed<'a>> {
     let mut mode = Mode::Window;
     let mut disk = None;
     let mut screenshot = None;
+    let mut offline = false;
     let mut persist = false;
     let mut data_dir = None;
     let mut graphics = None;
@@ -96,15 +103,23 @@ fn options<'a>(args: &[&'a str]) -> Result<Parsed<'a>> {
             | "--linux-check"
             | "--devices-check"
             | "--android-check"
+            | "--player"
             | "--android"
             | "--android-frame-check"
+            | "--android-net-check"
             | "--android-app-check"
                 if mode != Mode::Window =>
             {
                 bail!("conflicting modes\n{USAGE}")
             }
+            "--player" => mode = Mode::Player,
             "--system-info" => mode = Mode::SystemInfo,
-            "--android-check" | "--android" | "--android-frame-check" | "--android-app-check" => {
+            "--offline" if !offline => offline = true,
+            "--android-net-check"
+            | "--android-check"
+            | "--android"
+            | "--android-frame-check"
+            | "--android-app-check" => {
                 let mut next = || {
                     args.next()
                         .filter(|s| !s.is_empty() && !s.starts_with("--"))
@@ -112,6 +127,7 @@ fn options<'a>(args: &[&'a str]) -> Result<Parsed<'a>> {
                 };
                 let (k, r) = (next()?, next()?);
                 mode = match arg {
+                    "--android-net-check" => Mode::AndroidNetCheck(k, r),
                     "--android-check" => Mode::AndroidCheck(k, r),
                     "--android" => Mode::AndroidWindow(k, r),
                     "--android-frame-check" => Mode::AndroidFrameCheck(k, r, None),
@@ -217,22 +233,30 @@ fn options<'a>(args: &[&'a str]) -> Result<Parsed<'a>> {
         };
         mode = Mode::AndroidFrameCheck(k, r, screenshot);
     }
+    ensure!(
+        !offline || matches!(mode, Mode::AndroidWindow(_, _) | Mode::Player),
+        "--offline requires --android or --player"
+    );
     let is_android_stream = matches!(
         mode,
-        Mode::AndroidWindow(_, _) | Mode::AndroidFrameCheck(_, _, _) | Mode::AndroidAppCheck(_, _)
+        Mode::Player
+            | Mode::AndroidNetCheck(_, _)
+            | Mode::AndroidWindow(_, _)
+            | Mode::AndroidFrameCheck(_, _, _)
+            | Mode::AndroidAppCheck(_, _)
     );
     if (persist || data_dir.is_some() || graphics.is_some() || cpu.is_some()) && !is_android_stream
     {
         bail!(
-            "--persist, --data-dir, --graphics, and --cpu-profile require --android, --android-frame-check, or --android-app-check"
+            "--persist, --data-dir, --graphics, and --cpu-profile require an Android player or streaming check"
         );
     }
     let supports_apps = matches!(
         mode,
-        Mode::AndroidWindow(_, _) | Mode::AndroidAppCheck(_, _)
+        Mode::Player | Mode::AndroidWindow(_, _) | Mode::AndroidAppCheck(_, _)
     );
     if (apk.is_some() || launch.is_some()) && !supports_apps {
-        bail!("--apk and --launch require --android or --android-app-check");
+        bail!("--apk and --launch require --player, --android or --android-app-check");
     }
     if uninstall.is_some() && !matches!(mode, Mode::AndroidAppCheck(_, _)) {
         bail!("--uninstall requires --android-app-check");
@@ -255,6 +279,7 @@ fn options<'a>(args: &[&'a str]) -> Result<Parsed<'a>> {
     Ok(Parsed {
         profile,
         mode,
+        offline,
         persist,
         data_dir,
         graphics,
@@ -296,6 +321,14 @@ fn print_system_info() {
         if kvm_ok { "ready" } else { "unavailable" }
     );
     println!("Host CPU threads: {threads}");
+    println!(
+        "Android network: {}",
+        if linux::network_helper().is_some() {
+            "passt installed (IPv4)"
+        } else {
+            "offline; install passt"
+        }
+    );
     match resources::host_memory() {
         Some(m) => {
             println!(
@@ -389,7 +422,10 @@ fn main() -> Result<()> {
     let cpu = parsed
         .cpu
         .unwrap_or_else(|| CpuProfile::default_for(parsed.profile));
-    let data_dir = resolve_data_dir(parsed.persist, parsed.data_dir)?;
+    let data_dir = resolve_data_dir(
+        parsed.persist || parsed.mode == Mode::Player,
+        parsed.data_dir,
+    )?;
 
     match parsed.mode {
         Mode::SystemInfo => {
@@ -399,22 +435,57 @@ fn main() -> Result<()> {
         Mode::AndroidCheck(kernel, root) => {
             linux::check(parsed.profile, kernel, linux::Check::Android(root.into()))
         }
-        Mode::AndroidWindow(kernel, root) => display::run_android(AndroidLaunchOptions {
-            profile: parsed.profile,
-            kernel: kernel.into(),
-            root: root.into(),
-            preset,
-            cpu,
-            data_dir,
-            startup_apk: parsed.apk.map(PathBuf::from),
-            startup_launch: parsed.launch.map(ToOwned::to_owned),
-        }),
+        Mode::AndroidWindow(_, _) | Mode::Player => {
+            let (kernel, root) = if let Mode::AndroidWindow(k, r) = parsed.mode {
+                (PathBuf::from(k), PathBuf::from(r))
+            } else {
+                let root = storage::default_data_dir()?.join("redroid12.img");
+                ensure!(
+                    root.is_file(),
+                    "Missing {}. Run scripts/install-desktop.sh first.",
+                    root.display()
+                );
+                let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")?;
+                let kernel = Path::new("/usr/lib/modules")
+                    .join(release.trim())
+                    .join("vmlinuz");
+                ensure!(
+                    kernel.is_file(),
+                    "Missing {}. Reboot after a kernel update or specify --android KERNEL ROOTFS.",
+                    kernel.display()
+                );
+                (kernel, root)
+            };
+            display::run_android(AndroidLaunchOptions {
+                profile: parsed.profile,
+                kernel,
+                root,
+                preset,
+                cpu,
+                data_dir,
+                network: !parsed.offline && linux::network_helper().is_some(),
+                startup_apk: parsed.apk.map(PathBuf::from),
+                startup_launch: parsed.launch.map(ToOwned::to_owned),
+            })
+        }
+        Mode::AndroidNetCheck(kernel, root) => linux::session::network_check(
+            SessionConfig {
+                profile: parsed.profile,
+                preset,
+                cpu,
+                data_dir,
+                network: true,
+            },
+            Path::new(kernel),
+            Path::new(root),
+        ),
         Mode::AndroidFrameCheck(kernel, root, shot) => linux::session::frame_check(
             SessionConfig {
                 profile: parsed.profile,
                 preset,
                 cpu,
                 data_dir,
+                network: false,
             },
             Path::new(kernel),
             Path::new(root),
@@ -426,6 +497,7 @@ fn main() -> Result<()> {
                 preset,
                 cpu,
                 data_dir,
+                network: false,
             },
             Path::new(kernel),
             Path::new(root),

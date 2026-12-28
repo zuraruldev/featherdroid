@@ -1,33 +1,19 @@
 use crate::{
+    display::{
+        BTN_BG, BTN_HOVER, DISABLED_FG, DIVIDER, FG, INK, MINT, MINT_HOVER, PANEL, SUB, WARN, fill,
+    },
     graphics,
-    layout::{FOOT, Layout, TOP},
+    layout::{FOOT, Layout},
     linux::session::spec_for,
     player::Player,
     text::Text,
 };
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use featherdroid::Profile;
 use sdl2::{pixels::Color, rect::Rect, render::WindowCanvas};
 
-const PANEL: Color = Color::RGB(29, 33, 43);
-const ROW_BG: Color = Color::RGB(37, 42, 54);
-const ROW_HOVER: Color = Color::RGB(51, 58, 74);
-const BTN_BG: Color = Color::RGB(45, 51, 65);
-const BTN_HOVER: Color = Color::RGB(69, 78, 96);
-const FG: Color = Color::RGB(242, 245, 250);
-const SUB: Color = Color::RGB(183, 194, 211);
-const DISABLED_FG: Color = Color::RGB(157, 164, 181);
-const WARN: Color = Color::RGB(255, 169, 144);
-const MINT: Color = Color::RGB(106, 232, 197);
-
-fn sdl(e: String) -> anyhow::Error {
-    anyhow!(e)
-}
-
-fn fill(c: &mut WindowCanvas, r: Rect, color: Color) -> Result<()> {
-    c.set_draw_color(color);
-    c.fill_rect(r).map_err(sdl)
-}
+const SELECTED: Color = Color::RGB(22, 56, 67);
+const MARGIN: i32 = 28;
 
 pub(crate) fn paint_library(
     c: &mut WindowCanvas,
@@ -36,179 +22,255 @@ pub(crate) fn paint_library(
     l: &Layout,
 ) -> Result<()> {
     t.clear_screen();
-    let sw = l.stage_width();
-    let x = 28;
-    let y = TOP as i32 + 20;
-    let body_w = sw.saturating_sub(56).max(120);
-    let header_w = sw.saturating_sub(176).max(160);
-    let heading = if p.profile == Profile::Lite {
-        "Lite Game Launcher"
-    } else {
-        "General App Library"
-    };
-    t.label(c, heading, (x, y), 24, header_w, FG)?;
-
-    let spec = spec_for(p.profile, p.preset);
-    let persist = if p.data_dir.is_some() {
-        "Persistent /data"
-    } else {
-        "Ephemeral session"
-    };
-    let sub = format!(
-        "{} MiB guest  |  {}x{} @ {} fps  |  CPU {}  |  {persist}",
-        spec.mib,
-        spec.width,
-        spec.height,
-        spec.fps,
-        p.cpu.label(),
-    );
-    t.label(c, &sub, (x, y + 36), 13, body_w, SUB)?;
-    t.label(c, graphics::gpu_summary(), (x, y + 58), 12, body_w, SUB)?;
-
-    if p.android_ready() {
-        let rr = l.library_refresh_rect();
-        let bg = if p.loading_apps {
-            PANEL
-        } else if p.hover_refresh {
-            BTN_HOVER
-        } else {
-            BTN_BG
-        };
-        fill(c, rr, bg)?;
+    toolbar(c, t, p, l)?;
+    let width = l.library_row(0).width();
+    let y = l.library_row(0).y();
+    if let Some(err) = p.error.as_ref().or(p.apps_error.as_ref()) {
         t.label(
             c,
-            if p.loading_apps {
-                "Loading..."
+            if p.error.is_some() {
+                "Android stopped"
             } else {
-                "Refresh"
+                "Cannot load apps"
             },
-            (rr.x() + 16, rr.y() + 13),
-            13,
-            80,
-            if p.loading_apps { DISABLED_FG } else { FG },
-        )?;
-    }
-
-    if let Some(err) = &p.error {
-        t.label(c, "Android stopped", (x, y + 102), 18, header_w, WARN)?;
-        for (i, line) in t.lines(err, 14, body_w).iter().take(4).enumerate() {
-            t.label(c, line, (x, y + 132 + i as i32 * 20), 14, body_w, WARN)?;
-        }
-        return Ok(());
-    }
-    if let Some(err) = &p.apps_error {
-        t.label(
-            c,
-            &format!("App list error: {err}"),
-            (x, y + 96),
-            14,
-            body_w,
+            (MARGIN, y),
+            20,
+            width,
             WARN,
         )?;
-        return Ok(());
+        for (i, line) in t.lines(err, 15, width).iter().take(5).enumerate() {
+            t.label(c, line, (MARGIN, y + 38 + i as i32 * 22), 15, width, FG)?;
+        }
+    } else if p.apps.is_empty() {
+        empty_state(c, t, p, l)?;
+    } else {
+        let start = p.scroll_offset;
+        let end = (start + l.library_max_rows()).min(p.apps.len());
+        for idx in start..end {
+            paint_row(c, t, p, l, idx)?;
+        }
+        let note = if p.apps.len() > l.library_max_rows() {
+            format!("{}–{end} of {} apps", start + 1, p.apps.len())
+        } else if p.profile == Profile::Lite {
+            "Lite runs one game at a time. Use General for other apps.".into()
+        } else {
+            String::new()
+        };
+        let note_y = l.library_row(end.saturating_sub(start)).y() + 5;
+        if !note.is_empty() && note_y + 24 < l.h as i32 - FOOT as i32 - 72 {
+            for (i, line) in t.lines(&note, 14, width).iter().enumerate() {
+                t.label(c, line, (MARGIN, note_y + i as i32 * 21), 14, width, SUB)?;
+            }
+        }
     }
-    if p.loading_apps && p.apps.is_empty() {
+    session_info(c, t, p, l)
+}
+
+fn toolbar(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Result<()> {
+    let r = l.library_install_rect(p.running());
+    let title = if p.profile == Profile::Lite {
+        "Game library"
+    } else {
+        "App library"
+    };
+    let title_w = (r.x() - MARGIN - 10).max(1) as u32;
+    t.label(
+        c,
+        title,
+        (MARGIN, r.y() + 1),
+        if title_w < 245 { 25 } else { 32 },
+        title_w,
+        FG,
+    )?;
+    let ready = p.can_install();
+    let bg = if !ready {
+        PANEL
+    } else if p.hover_install {
+        MINT_HOVER
+    } else {
+        BTN_BG
+    };
+    let fg = if !ready {
+        DISABLED_FG
+    } else if p.hover_install {
+        INK
+    } else {
+        MINT
+    };
+    fill(c, r, bg)?;
+    t.label(c, "Install APK", (r.x() + 13, r.y() + 12), 15, 90, fg)?;
+    t.label(c, "Alt+I", (r.right() - 46, r.y() + 14), 13, 44, fg)?;
+    if p.running() {
+        let rr = l.library_refresh_rect();
+        fill(c, rr, if p.hover_refresh { BTN_HOVER } else { PANEL })?;
+        let text = if p.loading_apps {
+            "Loading…"
+        } else {
+            "Refresh  F6"
+        };
+        let color = if p.android_boot_complete() && !p.app_busy() {
+            FG
+        } else {
+            DISABLED_FG
+        };
         t.label(
             c,
-            "Loading installed Android packages...",
-            (x, y + 102),
+            text,
+            (rr.x() + 12, rr.y() + 12),
             15,
-            body_w,
-            MINT,
+            rr.width().saturating_sub(14).max(1),
+            color,
         )?;
-        return Ok(());
     }
-    if p.apps.is_empty() {
-        let empty = if p.running() {
-            "No launchable apps reported yet. Click Refresh or install an APK with --apk FILE."
-        } else {
-            "Press Start to boot Android 12 and load your installed apps, or pass --persist --apk FILE."
-        };
-        for (i, line) in t.lines(empty, 15, body_w).iter().take(3).enumerate() {
-            t.label(c, line, (x, y + 104 + i as i32 * 22), 15, body_w, SUB)?;
-        }
-        return Ok(());
-    }
+    let hint = if let Some(path) = &p.startup_apk {
+        format!(
+            "Queued for startup: {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    } else {
+        "Drop an APK or split-APK folder here, or pick an APK.".into()
+    };
+    t.label(
+        c,
+        &hint,
+        (MARGIN, r.y() + 52),
+        15,
+        l.library_row(0).width(),
+        SUB,
+    )
+}
 
-    let max_rows = l.library_max_rows();
-    let start = p.scroll_offset.min(p.apps.len().saturating_sub(1));
-    let end = (start + max_rows).min(p.apps.len());
-    for (slot, (idx, entry)) in p.apps[start..end]
-        .iter()
-        .enumerate()
-        .map(|(s, e)| (s, (start + s, e)))
-    {
-        paint_row(c, t, p, l, slot, idx, entry)?;
-    }
-
-    let note_y = l.library_row(end - start).y() + 6;
-    if note_y + 20 < (l.h - FOOT) as i32 {
-        if p.apps.len() > max_rows {
-            let range = format!(
-                "Showing {}-{} of {} apps (scroll wheel or Up/Down)",
-                start + 1,
-                end,
-                p.apps.len()
-            );
-            t.label(c, &range, (x, note_y), 12, body_w, SUB)?;
-        } else if p.profile == Profile::Lite {
-            t.label(
-                c,
-                "Lite runs one game at a time (1536 MiB guest) and stops KVM automatically on exit.",
-                (x, note_y),
-                12,
-                body_w,
-                SUB,
-            )?;
-        }
+fn empty_state(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Result<()> {
+    let (heading, body) = if !p.running() {
+        (
+            "Start Android to see your apps",
+            "Press Space or click Start. Your installed apps will appear here.",
+        )
+    } else if p.loading_apps || !p.android_boot_complete() {
+        (
+            "Loading your apps…",
+            "Android will update this list when it’s ready.",
+        )
+    } else {
+        (
+            "No apps found",
+            "Install an APK or press F6 to check again.",
+        )
+    };
+    let y = (l.h as i32 - 88) / 2;
+    let width = l.library_row(0).width().saturating_sub(110).max(1);
+    t.logo(c, Rect::new(MARGIN, y, 88, 88))?;
+    let x = MARGIN + 110;
+    t.label(
+        c,
+        heading,
+        (x, y + 4),
+        if width < 400 { 20 } else { 23 },
+        width,
+        FG,
+    )?;
+    for (i, line) in t.lines(body, 15, width).iter().enumerate() {
+        t.label(c, line, (x, y + 42 + i as i32 * 21), 15, width, SUB)?;
     }
     Ok(())
 }
 
-fn paint_row(
-    c: &mut WindowCanvas,
-    t: &mut Text,
-    p: &Player,
-    l: &Layout,
-    slot: usize,
-    idx: usize,
-    entry: &crate::games::AppEntry,
-) -> Result<()> {
-    let r = l.library_row(slot);
-    let hovered = p.hover_row == Some(idx);
-    let selected = p.focus.is_none() && p.selected_app == idx;
-    fill(c, r, if hovered { ROW_HOVER } else { ROW_BG })?;
-    if selected {
-        c.set_draw_color(FG);
-        c.draw_rect(Rect::new(
-            r.x() - 2,
-            r.y() - 2,
-            r.width() + 4,
-            r.height() + 4,
-        ))
-        .map_err(sdl)?;
-    }
-    let is_active = p.active_app.as_deref() == Some(entry.package.as_str());
-    let name_w = r.width().saturating_sub(210).max(120);
-    t.label(c, &entry.label, (r.x() + 14, r.y() + 8), 15, name_w, FG)?;
-    t.label(c, &entry.package, (r.x() + 14, r.y() + 31), 12, name_w, SUB)?;
+fn session_info(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Result<()> {
+    let y = l.h as i32 - FOOT as i32 - 72;
+    let width = l.library_row(0).width();
+    let spec = spec_for(p.profile, p.preset);
+    fill(c, Rect::new(MARGIN, y, width, 1), DIVIDER)?;
+    let storage = if p.data_dir.is_some() {
+        "Data saved on disk"
+    } else {
+        "Data erased on stop"
+    };
+    let info = format!(
+        "{} MiB RAM  /  {} × {}  /  {} fps cap  /  {storage}",
+        spec.mib, spec.width, spec.height, spec.fps
+    );
+    t.label(c, &info, (MARGIN, y + 12), 14, width, FG)?;
+    t.label(c, graphics::gpu_summary(), (MARGIN, y + 37), 13, width, SUB)
+}
 
-    if is_active && p.android_ready() {
-        t.label(c, "Running", (r.right() - 170, r.y() + 18), 13, 74, MINT)?;
+fn paint_row(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout, idx: usize) -> Result<()> {
+    let slot = idx - p.scroll_offset;
+    let entry = &p.apps[idx];
+    let r = l.library_row(slot);
+    let selected = p.focus.is_none() && p.selected_app == idx;
+    let hovered = p.hover_row == Some(idx);
+    fill(
+        c,
+        r,
+        if hovered {
+            BTN_HOVER
+        } else if selected {
+            SELECTED
+        } else {
+            PANEL
+        },
+    )?;
+    if selected {
+        fill(c, Rect::new(r.x(), r.y(), 4, r.height()), MINT)?;
+    }
+    let (symbol, accent) = match entry.package.as_str() {
+        "com.mobilechess.gp" => ('♟', Color::RGB(252, 205, 121)),
+        "com.netmarble.skiagb" => ('♜', Color::RGB(174, 176, 255)),
+        _ => (
+            entry
+                .label
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_ascii_uppercase(),
+            MINT,
+        ),
+    };
+    let tile = Rect::new(r.x() + 15, r.y() + 12, 46, 46);
+    fill(c, tile, INK)?;
+    t.label(
+        c,
+        &symbol.to_string(),
+        (tile.x() + 10, tile.y() + 6),
+        29,
+        36,
+        accent,
+    )?;
+    let active = p.active_app.as_deref() == Some(&entry.package) && p.android_ready();
+    let show_running = active && r.width() >= 560;
+    let name_w = r
+        .width()
+        .saturating_sub(if show_running { 258 } else { 204 })
+        .max(1);
+    t.label(
+        c,
+        &entry.label,
+        (r.x() + 76, r.y() + 11),
+        if name_w < 310 { 16 } else { 17 },
+        name_w,
+        FG,
+    )?;
+    t.label(c, &entry.package, (r.x() + 76, r.y() + 38), 14, name_w, SUB)?;
+    if active {
+        if show_running {
+            t.label(c, "Running", (r.right() - 170, r.y() + 25), 14, 74, MINT)?;
+        }
         let sr = l.library_stop_rect(slot);
         fill(c, sr, BTN_BG)?;
-        t.label(c, "Stop", (sr.x() + 20, sr.y() + 14), 13, 46, FG)?;
+        t.label(c, "Stop", (sr.x() + 20, sr.y() + 12), 15, 46, FG)?;
     } else {
         let (status, color) = if !p.running() {
-            ("Start VM", SUB)
+            ("Start Android", SUB)
         } else if !p.android_boot_complete() {
-            ("Booting...", SUB)
+            ("Starting…", SUB)
+        } else if p.app_busy() {
+            ("Updating…", SUB)
         } else if entry.installed {
             ("Launch", MINT)
         } else {
-            ("Install via --apk", SUB)
+            ("Not installed", SUB)
         };
-        t.label(c, status, (r.right() - 148, r.y() + 18), 13, 136, color)?;
+        t.label(c, status, (r.right() - 122, r.y() + 25), 15, 118, color)?;
     }
     Ok(())
 }

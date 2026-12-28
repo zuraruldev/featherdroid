@@ -46,7 +46,7 @@ fn desktop_round_trip() -> Result<()> {
     let s = sdl2::init().map_err(sdl)?;
     let video = s.video().map_err(sdl)?;
     let win = video
-        .window("FeatherDroid integration test", 1126, 640)
+        .window("FeatherDroid integration test", 1166, 640)
         .hidden()
         .build()?;
     let mut c = win.into_canvas().software().build()?;
@@ -166,7 +166,7 @@ fn android_desktop_round_trip() -> Result<()> {
     let win = s
         .video()
         .map_err(sdl)?
-        .window("FeatherDroid Lite | Android 12", 1126, 680)
+        .window("FeatherDroid Lite | Android 12", 1166, 680)
         .hidden()
         .build()?;
     let mut c = win.into_canvas().software().build()?;
@@ -219,7 +219,7 @@ fn android_desktop_round_trip() -> Result<()> {
         .as_deref()
         .and_then(|n| n.strip_prefix("Saved "))
         .expect("Shot button should save PPM");
-    assert!(std::fs::read(saved)?.starts_with(b"P6\n640 360\n255\n"));
+    assert!(std::fs::read(saved)?.starts_with(b"P6\n960 540\n255\n"));
     let _ = std::fs::remove_file(saved);
 
     // Toggle Library view while running, wait for live refresh to settle, then return to Screen.
@@ -236,10 +236,10 @@ fn android_desktop_round_trip() -> Result<()> {
     activate(&mut c, &mut p, click(view_btn.x() + 20, view_btn.y() + 20))?;
     assert_eq!(p.view, ViewMode::Screen);
 
-    // Tap the Gallery icon (34% x, 71% y) inside the Android viewport and verify app opens.
+    // Tap the Gallery icon (28% x, 76% y) inside the Android viewport and verify app opens.
     let before = p.android_frame.as_ref().unwrap().clone();
-    let vx = (l.viewport.x + l.viewport.width * 34 / 100) as i32;
-    let vy = (l.viewport.y + l.viewport.height * 71 / 100) as i32;
+    let vx = (l.viewport.x + l.viewport.width * 28 / 100) as i32;
+    let vy = (l.viewport.y + l.viewport.height * 76 / 100) as i32;
     activate(&mut c, &mut p, click(vx, vy))?;
     std::thread::sleep(Duration::from_millis(80));
     let up = Event::MouseButtonUp {
@@ -296,4 +296,135 @@ fn android_desktop_round_trip() -> Result<()> {
     activate(&mut c, &mut p, click(1020, 90))?;
     assert!(p.android.is_none());
     Ok(())
+}
+
+#[test]
+fn drop_accepts_one_apk_or_split_directory_and_ignores_diagnostics() {
+    let layout = Layout::new((760, 656));
+    let mut p = Player::new_android(Profile::Lite, "k".into(), "r".into());
+    let drop = |name: &str| Event::DropFile {
+        timestamp: 1,
+        window_id: 1,
+        filename: name.to_owned(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.APK");
+    std::fs::write(&file, b"test").unwrap();
+    command(drop(file.to_str().unwrap()), &layout, &mut p);
+    assert_eq!(p.startup_apk.as_ref(), Some(&file));
+    command(drop(dir.path().to_str().unwrap()), &layout, &mut p);
+    assert_eq!(p.startup_apk.as_ref(), Some(&file));
+    p.startup_apk = None;
+    let link = dir.path().join("link.apk");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    command(drop(link.to_str().unwrap()), &layout, &mut p);
+    assert_eq!(p.startup_apk, None);
+    assert!(p.notice.as_deref().unwrap_or("").contains("Symlink"));
+    command(drop(dir.path().to_str().unwrap()), &layout, &mut p);
+    assert_eq!(p.startup_apk.as_deref(), Some(dir.path()));
+    let mut diagnostic = Player::new(Profile::General);
+    command(drop(file.to_str().unwrap()), &layout, &mut diagnostic);
+    assert_eq!(diagnostic.startup_apk, None);
+}
+
+#[test]
+fn library_keys_return_from_controls_and_activate_visible_rows() {
+    let l = Layout::new((760, 656));
+    let mut p = Player::new_android(Profile::Lite, "k".into(), "r".into());
+    command(key(Keycode::Tab), &l, &mut p);
+    assert_eq!(p.focus, Some(Button::Power));
+    command(key(Keycode::Down), &l, &mut p);
+    assert_eq!(
+        command(key(Keycode::Return), &l, &mut p),
+        Some(Action::LaunchIndex(1))
+    );
+    p.press(Button::Profile);
+    assert_eq!(
+        command(key(Keycode::Return), &l, &mut p),
+        Some(Action::Press(Button::Power))
+    );
+}
+
+#[test]
+#[ignore = "requires SDL video (SDL_VIDEODRIVER=dummy), no guest"]
+fn player_preview() -> Result<()> {
+    use sdl2::render::ScaleMode;
+    let s = sdl2::init().map_err(sdl)?;
+    let video = s.video().map_err(sdl)?;
+    for (w, h) in [(760, 656), (1166, 680)] {
+        let win = video.window("Preview", w, h).hidden().build()?;
+        let mut c = win.into_canvas().software().build()?;
+        let creator = c.texture_creator();
+        let mut t = Text::load(&creator)?;
+        assert_eq!(
+            t.screen(960, 540, PixelFormatEnum::ABGR8888)?.scale_mode(),
+            ScaleMode::Linear
+        );
+        assert_eq!(
+            t.screen(640, 360, PixelFormatEnum::RGB888)?.scale_mode(),
+            ScaleMode::Nearest
+        );
+        for profile in [Profile::Lite, Profile::General] {
+            let mut p = Player::new_android(profile, "k".into(), "r".into());
+            paint(&mut c, &mut t, &mut p)?;
+            capture(&c, &format!("{profile:?}-{w}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn library_toolbar_actions_follow_readiness() {
+    let l = Layout::new((760, 656));
+    let mut p = Player::new_android(Profile::Lite, "k".into(), "r".into());
+    let install = l.library_install_rect(false);
+    let refresh = l.library_refresh_rect();
+    assert!(l.library_install_rect(true).right() < refresh.left());
+    assert!(install.bottom() < l.library_row(0).y());
+    assert_eq!(
+        l.click(install.x(), install.y(), &p),
+        Some(Action::ChooseApk)
+    );
+    assert_eq!(
+        android_alt_shortcut(Keycode::I, &p),
+        Some(Action::ChooseApk)
+    );
+    p.loading_apps = true;
+    assert_eq!(l.click(install.x(), install.y(), &p), None);
+    assert_eq!(android_alt_shortcut(Keycode::I, &p), None);
+    assert_eq!(command(key(Keycode::Return), &l, &mut p), None);
+    p.loading_apps = false;
+    p.apps_error = Some("Cannot update apps".into());
+    let row = l.library_row(0);
+    assert_eq!(l.click(row.x(), row.y(), &p), None);
+    assert_eq!(command(key(Keycode::Return), &l, &mut p), None);
+}
+
+#[test]
+fn network_preference_survives_profile_and_session_changes() {
+    let mut p = Player::new_android(Profile::Lite, "k".into(), "r".into());
+    assert!(!p.network);
+    p.network = true;
+    p.press(Button::Profile);
+    p.stop_vm();
+    assert!(p.network);
+}
+
+#[test]
+fn stop_shortcut_only_targets_the_selected_running_app() {
+    let mut p = Player::new_android(Profile::Lite, "k".into(), "r".into());
+    assert_eq!(android_alt_shortcut(Keycode::X, &p), None);
+    p.active_app = Some(p.apps[0].package.clone());
+    assert_eq!(
+        android_alt_shortcut(Keycode::X, &p),
+        Some(Action::StopIndex(0))
+    );
+    p.select_library(1, 4);
+    assert_eq!(android_alt_shortcut(Keycode::X, &p), None);
+    p.select_library(-1, 4);
+    p.loading_apps = true;
+    assert_eq!(android_alt_shortcut(Keycode::X, &p), None);
+    p.loading_apps = false;
+    p.view = ViewMode::Screen;
+    assert_eq!(android_alt_shortcut(Keycode::X, &p), None);
 }

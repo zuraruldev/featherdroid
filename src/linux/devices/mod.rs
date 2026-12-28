@@ -3,6 +3,7 @@ mod backing;
 pub(super) use backing::Backing;
 mod console;
 mod disk;
+pub(crate) mod network;
 mod packet;
 mod ring;
 #[cfg(test)]
@@ -18,7 +19,7 @@ use virtio_queue::QueueT;
 use vm_memory::GuestMemoryMmap;
 
 const FIRST: u64 = 0xd000_0000;
-const IRQS: [u32; 3] = [5, 10, 11];
+const IRQS: [u32; 4] = [5, 10, 11, 12];
 const MAX_CONSOLE_IN: usize = 256 << 10;
 
 pub struct Bus<'a> {
@@ -26,6 +27,7 @@ pub struct Bus<'a> {
     mem: &'a GuestMemoryMmap,
     file: Backing<'a>,
     userdata: Option<Backing<'a>>,
+    network: Option<network::Network>,
     devices: Vec<Transport>,
     console_decoder: Decoder,
     console_inbox: ConsoleInbox,
@@ -53,6 +55,7 @@ impl<'a> Bus<'a> {
             ],
             file,
             userdata: None,
+            network: None,
             console_decoder: Decoder::default(),
             console_inbox: ConsoleInbox::default(),
             console_in: VecDeque::new(),
@@ -70,6 +73,7 @@ impl<'a> Bus<'a> {
             })?],
             file,
             userdata: None,
+            network: None,
             console_decoder: Decoder::default(),
             console_inbox: ConsoleInbox::default(),
             console_in: VecDeque::new(),
@@ -81,6 +85,7 @@ impl<'a> Bus<'a> {
         mem: &'a GuestMemoryMmap,
         file: Backing<'a>,
         userdata: Option<Backing<'a>>,
+        network: Option<network::Network>,
         width: u32,
         height: u32,
     ) -> Result<Self> {
@@ -99,9 +104,13 @@ impl<'a> Bus<'a> {
                 userdata: true,
             })?);
         }
+        if network.is_some() {
+            devices.push(Transport::new(Kind::Network)?);
+        }
         Ok(Self {
             vm,
             mem,
+            network,
             devices,
             file,
             userdata,
@@ -110,6 +119,18 @@ impl<'a> Bus<'a> {
             console_in: VecDeque::new(),
             injected: false,
         })
+    }
+    pub fn flush_network(&mut self) -> Result<()> {
+        let Some(net) = self.network.as_mut() else {
+            return Ok(());
+        };
+        let index = self.devices.len() - 1;
+        let nic = &mut self.devices[index];
+        debug_assert!(matches!(nic.kind, Kind::Network));
+        if nic.active() && net.receive(&mut nic.queues[0], self.mem)? {
+            self.signal(index)?;
+        }
+        Ok(())
     }
     pub fn console_rx_room(&self) -> usize {
         MAX_CONSOLE_IN.saturating_sub(self.console_in.len())
@@ -167,7 +188,11 @@ impl<'a> Bus<'a> {
                 };
                 disk::service(backing, readonly, &mut d.queues[0], self.mem)?
             }
-            (Kind::Network, 1) => packet::service(&mut d.queues, self.mem)?,
+            (Kind::Network, 1) => match self.network.as_ref() {
+                Some(net) => net.transmit(&mut d.queues[1], self.mem)?,
+                None => packet::service(&mut d.queues, self.mem)?,
+            },
+            // RX refills are serviced before the next KVM_RUN, even without a TX kick.
             (Kind::Keyboard, 1) => {
                 let queue = &mut d.queues[1];
                 let mut done = false;

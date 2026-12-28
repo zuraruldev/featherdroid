@@ -22,22 +22,22 @@ use sdl2::{
 };
 use std::time::{Duration, Instant};
 
-const INK: Color = Color::RGB(16, 19, 26);
-const PANEL: Color = Color::RGB(29, 33, 43);
-const BTN_BG: Color = Color::RGB(45, 51, 65);
-const BTN_HOVER: Color = Color::RGB(69, 78, 96);
-const DIVIDER: Color = Color::RGB(56, 63, 79);
-const FG: Color = Color::RGB(242, 245, 250);
-const SUB: Color = Color::RGB(183, 194, 211);
-const DISABLED_FG: Color = Color::RGB(157, 164, 181);
-const WARN: Color = Color::RGB(255, 169, 144);
-const MINT: Color = Color::RGB(106, 232, 197);
-const MINT_HOVER: Color = Color::RGB(163, 251, 225);
+pub(crate) const INK: Color = Color::RGB(10, 17, 31);
+pub(crate) const PANEL: Color = Color::RGB(17, 27, 45);
+pub(crate) const BTN_BG: Color = Color::RGB(31, 46, 69);
+pub(crate) const BTN_HOVER: Color = Color::RGB(43, 65, 92);
+pub(crate) const DIVIDER: Color = Color::RGB(46, 64, 87);
+pub(crate) const FG: Color = Color::RGB(241, 247, 255);
+pub(crate) const SUB: Color = Color::RGB(172, 190, 212);
+pub(crate) const DISABLED_FG: Color = Color::RGB(138, 156, 181);
+pub(crate) const WARN: Color = Color::RGB(255, 176, 145);
+pub(crate) const MINT: Color = Color::RGB(99, 235, 195);
+pub(crate) const MINT_HOVER: Color = Color::RGB(163, 251, 225);
 
 fn sdl(e: String) -> anyhow::Error {
     anyhow!(e)
 }
-fn fill(c: &mut WindowCanvas, r: Rect, color: Color) -> Result<()> {
+pub(crate) fn fill(c: &mut WindowCanvas, r: Rect, color: Color) -> Result<()> {
     c.set_draw_color(color);
     c.fill_rect(r).map_err(sdl)
 }
@@ -68,7 +68,7 @@ fn button_text(b: Button, c: &WindowCanvas, p: &Player) -> (&'static str, &'stat
         Button::Cpu => (
             match p.cpu {
                 resources::CpuProfile::Eco => "CPU Eco",
-                resources::CpuProfile::Balanced => "CPU Bal",
+                resources::CpuProfile::Balanced => "CPU Balanced",
                 resources::CpuProfile::Performance => "CPU Perf",
             },
             "U",
@@ -83,8 +83,8 @@ fn button_text(b: Button, c: &WindowCanvas, p: &Player) -> (&'static str, &'stat
         ),
         Button::Home => ("Home", "Alt+H"),
         Button::Back => ("Back", "Alt+B"),
-        Button::Recents => ("Recents", "Alt+R"),
-        Button::Shot => ("Shot", "Alt+C"),
+        Button::Recents => ("Recent apps", "Alt+R"),
+        Button::Shot => ("Screenshot", "Alt+C"),
     }
 }
 
@@ -95,12 +95,14 @@ fn controls(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Resul
         Rect::new(right, TOP as i32, SIDE, l.h.saturating_sub(TOP + FOOT)),
         PANEL,
     )?;
+    fill(
+        c,
+        Rect::new(right, TOP as i32, 1, l.h.saturating_sub(TOP + FOOT)),
+        DIVIDER,
+    )?;
     if p.is_android() {
-        fill(
-            c,
-            Rect::new(right + 12, TOP as i32 + 347, SIDE - 24, 1),
-            DIVIDER,
-        )?;
+        let divider = l.button_for(Button::Home, true).y() - 8;
+        fill(c, Rect::new(right + 12, divider, SIDE - 24, 1), DIVIDER)?;
     }
     let android = p.is_android();
     for &b in p.buttons() {
@@ -134,15 +136,29 @@ fn controls(c: &mut WindowCanvas, t: &mut Text, p: &Player, l: &Layout) -> Resul
         } else {
             DISABLED_FG
         };
-        t.label(c, name, (r.x() + 9, r.y() + 12), 14, 96, fg)?;
-        let key_w = if key.len() >= 5 { 49 } else { 32 };
+        let key_w = if key.len() >= 5 { 50 } else { 34 };
+        let key_x = r.right() - key_w;
+        t.label(
+            c,
+            name,
+            (r.x() + 12, r.y() + 12),
+            if primary { 17 } else { 15 },
+            (key_x - r.x() - 16) as u32,
+            fg,
+        )?;
         t.label(
             c,
             key,
-            (r.right() - key_w, r.y() + 14),
-            12,
-            48,
-            if primary { INK } else { SUB },
+            (key_x, r.y() + 14),
+            13,
+            key_w as u32,
+            if primary {
+                INK
+            } else if active {
+                SUB
+            } else {
+                DISABLED_FG
+            },
         )?;
     }
     Ok(())
@@ -261,16 +277,22 @@ pub(crate) fn paint(c: &mut WindowCanvas, t: &mut Text, p: &mut Player) -> Resul
         return Ok(());
     }
     fill(c, Rect::new(0, 0, l.w, TOP), PANEL)?;
-    t.label(c, "FeatherDroid", (18, 13), 21, 160, FG)?;
+    t.logo(c, Rect::new(14, 6, 44, 44))?;
+    t.label(c, "FeatherDroid", (65, 12), 21, 166, FG)?;
+    fill(c, Rect::new(0, TOP as i32 - 1, l.w, 1), DIVIDER)?;
     let kind = if p.is_android() {
-        if p.data_dir.is_some() {
-            "Android 12 / Persist"
-        } else {
-            "Android 12"
-        }
+        "Android 12"
     } else {
         "Diagnostic"
     };
+    t.label(
+        c,
+        &format!("{kind}   /   {:?}", p.profile),
+        (236, 18),
+        14,
+        180,
+        SUB,
+    )?;
     let state = if let Some(s) = &p.android {
         match s.state() {
             SessionState::Running { .. } => "Running",
@@ -283,44 +305,94 @@ pub(crate) fn paint(c: &mut WindowCanvas, t: &mut Text, p: &mut Player) -> Resul
     } else {
         "Off"
     };
-    t.label(
-        c,
-        &format!("{:?}   /   {kind}   /   {state}", p.profile),
-        (182, 17),
-        15,
-        360,
-        MINT,
-    )?;
-    let (w, h) = p.geometry();
-    let cap_text = if p.is_android() {
-        format!("{w} x {h}   {} fps   {}", p.fps_cap(), p.cpu.label())
-    } else {
-        format!("{w} x {h}   {} Hz cap", p.fps_cap())
-    };
-    t.label(c, &cap_text, (l.w as i32 - 224, 18), 14, 214, SUB)?;
+    let right = l.w as i32;
+    let state_color = if p.running() { MINT } else { SUB };
+    fill(c, Rect::new(right - 98, 25, 7, 7), state_color)?;
+    t.label(c, state, (right - 82, 18), 14, 78, state_color)?;
+    if p.is_android() {
+        let (network, net_color) = match &p.android {
+            Some(s) if s.network_enabled && s.network_connected() => ("Ethernet attached", SUB),
+            Some(s) if s.network_enabled && matches!(s.state(), SessionState::Booting(_)) => {
+                ("Ethernet starting", SUB)
+            }
+            Some(s) if s.network_enabled => ("Ethernet offline", WARN),
+            None if p.network => ("Ethernet on start", SUB),
+            _ => ("Network off", SUB),
+        };
+        t.label(c, network, (right - 262, 18), 14, 154, net_color)?;
+    }
+    if l.w >= 900 || !p.is_android() {
+        let (w, h) = p.geometry();
+        let x = right - if p.is_android() { 470 } else { 310 };
+        t.label(
+            c,
+            &format!("{w} × {h}   /   {} fps cap", p.fps_cap()),
+            (x, 18),
+            14,
+            200,
+            SUB,
+        )?;
+    }
+    if p.is_android() && p.view == ViewMode::Library {
+        p.select_library(0, l.library_max_rows());
+    }
     viewport(c, t, p, &l)?;
     controls(c, t, p, &l)?;
 
     let y = l.h.saturating_sub(FOOT) as i32 + 12;
-    let hint_w = l.w.saturating_sub(480).max(120);
+    fill(c, Rect::new(0, y - 12, l.w, 1), DIVIDER)?;
+    let hint_w = if p.notice.is_none() && l.w >= 940 {
+        l.w.saturating_sub(584).max(120)
+    } else {
+        l.w.saturating_sub(170).max(120)
+    };
     if let Some(notice) = &p.notice {
-        t.label(c, notice, (16, y), 13, hint_w, MINT)?;
+        t.label(
+            c,
+            notice,
+            (20, y),
+            14,
+            hint_w,
+            if notice.contains("failed") {
+                WARN
+            } else {
+                MINT
+            },
+        )?;
     } else {
         let hint = if p.is_android() && p.view == ViewMode::Library {
-            "Click an app to launch, Alt+L Screen, P/G/U tune"
+            if p.error.is_some() || p.apps_error.is_some() {
+                "Tab  Controls"
+            } else if p.apps.is_empty() {
+                if p.running() {
+                    "Alt+I  Install     Tab  Controls"
+                } else {
+                    "Space  Start     Tab  Controls"
+                }
+            } else if p.android_ready()
+                && p.apps
+                    .get(p.selected_app)
+                    .is_some_and(|e| p.active_app.as_deref() == Some(e.package.as_str()))
+            {
+                "↑ ↓  Select   Enter  Open   Alt+X  Stop"
+            } else {
+                "↑ ↓  Select   Enter  Open   Tab  Controls"
+            }
         } else if p.android_ready() {
-            "Click or drag to touch, Alt+L Library, Alt+H/B/R nav"
+            "Click or drag to touch     Alt+L  Library"
         } else if p.android.is_some() {
-            "Booting Android 12 inside KVM..."
+            "Starting Android 12…"
         } else if p.machine.is_some() {
             "Click or use arrow keys to move"
         } else {
             "Press P to change profiles"
         };
-        t.label(c, hint, (16, y), 13, hint_w, SUB)?;
+        t.label(c, hint, (20, y), 14, hint_w, SUB)?;
+        if l.w >= 940 {
+            let mem = p.mem_summary().to_owned();
+            t.label(c, &mem, (right - 552, y), 13, 410, SUB)?;
+        }
     }
-    let mem = p.mem_summary().to_owned();
-    t.label(c, &mem, (l.w as i32 - 456, y), 13, 316, FG)?;
     t.label(
         c,
         if c.window().fullscreen_state() == FullscreenType::Off {
@@ -351,6 +423,10 @@ fn dispatch(action: Action, c: &mut WindowCanvas, p: &mut Player) -> Result<bool
         Action::LaunchIndex(idx) => p.launch_row(idx),
         Action::StopIndex(idx) => p.stop_row(idx),
         Action::RefreshApps => p.refresh_apps(),
+        Action::ChooseApk => {
+            p.release_inputs();
+            p.start_choose_apk();
+        }
         Action::Touch(act, x, y) => {
             p.touch_active = act != TouchAction::Up;
             if let Some(s) = &p.android {
@@ -393,6 +469,15 @@ fn android_alt_shortcut(key: Keycode, p: &Player) -> Option<Action> {
         Keycode::B if p.android_ready() => Some(Action::AndroidNav(NavKey::Back)),
         Keycode::R if p.android_ready() => Some(Action::AndroidNav(NavKey::Recents)),
         Keycode::L => Some(Action::Press(Button::View)),
+        Keycode::I if p.can_install() => Some(Action::ChooseApk),
+        Keycode::X
+            if p.rows_enabled()
+                && p.apps
+                    .get(p.selected_app)
+                    .is_some_and(|e| p.active_app.as_deref() == Some(e.package.as_str())) =>
+        {
+            Some(Action::StopIndex(p.selected_app))
+        }
         Keycode::C if p.enabled(Button::Shot) => Some(Action::Press(Button::Shot)),
         Keycode::S if p.android.is_some() => Some(Action::Press(Button::Power)),
         _ => None,
@@ -401,6 +486,10 @@ fn android_alt_shortcut(key: Keycode, p: &Player) -> Option<Action> {
 
 fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
     match event {
+        Event::DropFile { filename, .. } if p.is_android() => {
+            p.queue_install(filename.into());
+            None
+        }
         Event::KeyUp {
             keycode: Some(key), ..
         } if p.is_android() => to_linux_key(key)
@@ -444,11 +533,14 @@ fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
             repeat,
             ..
         } => {
-            if p.is_android()
-                && p.view == ViewMode::Library
-                && p.focus.is_none()
-                && !p.apps.is_empty()
-            {
+            if p.is_android() && p.view == ViewMode::Library {
+                if key == Keycode::F6 && !repeat && p.android_boot_complete() && !p.app_busy() {
+                    return Some(Action::RefreshApps);
+                }
+                if matches!(key, Keycode::Down | Keycode::Up) {
+                    p.focus = None;
+                    p.hover_row = None;
+                }
                 let max_rows = l.library_max_rows();
                 if key == Keycode::Down {
                     p.select_library(1, max_rows);
@@ -502,10 +594,13 @@ fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
             }
             p.hover = l.hit(x, y, p);
             p.hover_row = l.hit_library_row(x, y, p);
+            p.hover_install = p.view == ViewMode::Library
+                && p.can_install()
+                && l.library_install_rect(p.running()).contains_point((x, y));
             p.hover_refresh = p.is_android()
                 && p.view == ViewMode::Library
-                && p.android_ready()
-                && !p.loading_apps
+                && p.android_boot_complete()
+                && !p.app_busy()
                 && l.library_refresh_rect().contains_point((x, y));
             None
         }
@@ -516,6 +611,7 @@ fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
             p.hover = None;
             p.hover_row = None;
             p.hover_refresh = false;
+            p.hover_install = false;
             p.release_inputs();
             None
         }
@@ -526,6 +622,7 @@ fn command(event: Event, l: &Layout, p: &mut Player) -> Option<Action> {
             p.hover = None;
             p.hover_row = None;
             p.hover_refresh = false;
+            p.hover_install = false;
             None
         }
         _ => None,
@@ -540,10 +637,11 @@ fn run_player(mut player: Player, title: &str) -> Result<()> {
         .context("Cannot open a display. Check your Wayland or X11 session, or use --check")?;
     let init_h = if player.is_android() { 680 } else { 640 };
     let mut win = video
-        .window(title, 1126, init_h)
+        .window(title, 960 + SIDE, init_h)
         .position_centered()
         .resizable()
         .build()?;
+    win.set_icon(crate::text::icon()?);
     let min_h = if player.is_android() { 656 } else { 440 };
     win.set_minimum_size(760, min_h)?;
     let mut c = win.into_canvas().software().build()?;
@@ -571,10 +669,12 @@ fn run_player(mut player: Player, title: &str) -> Result<()> {
             next.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
         } else if player.android.is_some() {
             33
+        } else if player.choosing_apk() {
+            50
         } else {
             2000
         };
-        let event = if !dirty && !player.running() {
+        let event = if !dirty && !player.running() && !player.choosing_apk() {
             Some(pump.wait_event())
         } else {
             pump.wait_event_timeout(wait)
@@ -593,18 +693,26 @@ fn run_player(mut player: Player, title: &str) -> Result<()> {
         ) {
             break;
         }
-        let hover_any =
-            player.hover.is_some() || player.hover_row.is_some() || player.hover_refresh;
-        let hover = (player.hover, player.hover_row, player.hover_refresh);
+        let hover_any = player.hover.is_some()
+            || player.hover_row.is_some()
+            || player.hover_refresh
+            || player.hover_install;
+        let hover = (
+            player.hover,
+            player.hover_row,
+            player.hover_refresh,
+            player.hover_install,
+        );
         let focus = (player.focus, player.selected_app, player.scroll_offset);
         let redraw = matches!(
             event,
-            Event::Window {
-                win_event: WindowEvent::Exposed
-                    | WindowEvent::SizeChanged(_, _)
-                    | WindowEvent::Restored,
-                ..
-            }
+            Event::DropFile { .. }
+                | Event::Window {
+                    win_event: WindowEvent::Exposed
+                        | WindowEvent::SizeChanged(_, _)
+                        | WindowEvent::Restored,
+                    ..
+                }
         );
         let action = command(event, &Layout::new(c.window().size()), &mut player);
         if let Some(a) = action
@@ -612,8 +720,10 @@ fn run_player(mut player: Player, title: &str) -> Result<()> {
         {
             break;
         }
-        let now_hover_any =
-            player.hover.is_some() || player.hover_row.is_some() || player.hover_refresh;
+        let now_hover_any = player.hover.is_some()
+            || player.hover_row.is_some()
+            || player.hover_refresh
+            || player.hover_install;
         if hover_any != now_hover_any
             && let Some(cursor) = &cursors[now_hover_any as usize]
         {
@@ -622,7 +732,13 @@ fn run_player(mut player: Player, title: &str) -> Result<()> {
         dirty |= action.is_some()
             || redraw
             || focus != (player.focus, player.selected_app, player.scroll_offset)
-            || hover != (player.hover, player.hover_row, player.hover_refresh);
+            || hover
+                != (
+                    player.hover,
+                    player.hover_row,
+                    player.hover_refresh,
+                    player.hover_install,
+                );
     }
     player.stop_vm();
     Ok(())
@@ -633,11 +749,7 @@ pub fn run(profile: Profile) -> Result<()> {
 }
 
 pub fn run_android(opts: AndroidLaunchOptions) -> Result<()> {
-    let title = match opts.profile {
-        Profile::Lite => "FeatherDroid Lite | Android 12",
-        Profile::General => "FeatherDroid General | Android 12",
-    };
-    run_player(Player::new_android_with(opts), title)
+    run_player(Player::new_android_with(opts), "FeatherDroid | Android 12")
 }
 
 #[cfg(test)]

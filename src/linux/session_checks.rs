@@ -142,7 +142,10 @@ fn wait_for_ready(session: &AndroidSession, start: Instant, deadline: Duration) 
         }
         thread::sleep(Duration::from_millis(100));
     }
-    bail!("timed out waiting for non-blank Android 12 frame")
+    bail!(
+        "timed out waiting for non-blank Android 12 frame: {:?}",
+        session.state()
+    )
 }
 
 fn wait_for_change(
@@ -167,6 +170,42 @@ fn wait_for_change(
         thread::sleep(Duration::from_millis(100));
     }
     Ok(false)
+}
+
+pub fn network_check(cfg: SessionConfig, kernel: &Path, root: &Path) -> Result<()> {
+    let start = Instant::now();
+    let mut session = AndroidSession::start(kernel, root, cfg)?;
+    ensure!(session.network_enabled, "network adapter missing");
+    // A connectivity failure can stall the framework independently of SurfaceFlinger.
+    while start.elapsed() < Duration::from_secs(45) {
+        match session.state() {
+            SessionState::Running { status, .. } if status == "Android 12 ready" => break,
+            SessionState::Error(err) => bail!("{err}"),
+            SessionState::Stopped => bail!("Android stopped before checking the network"),
+            _ => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    ensure!(
+        session.network_connected(),
+        "passt unavailable; check the host connection"
+    );
+    let reply = session
+        .control()
+        .exec(super::channel::OP_NETWORK, &[], Duration::from_secs(35))?;
+    let ready = session.state();
+    session.stop();
+    ensure!(
+        reply.ok,
+        "Android connectivity check failed: {}",
+        reply.body
+    );
+    ensure!(
+        matches!(ready, SessionState::Running {ref status, ..} if status == "Android 12 ready"),
+        "Network: {}; Android did not finish starting: {ready:?}",
+        reply.body
+    );
+    println!("Android 12: {}", reply.body);
+    Ok(())
 }
 
 pub fn frame_check(

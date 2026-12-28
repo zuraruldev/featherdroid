@@ -1,3 +1,6 @@
+#[path = "chooser.rs"]
+mod chooser;
+use self::chooser::{ApkChooser, ChooseOutcome};
 use crate::{
     games::{self, AppEntry},
     graphics::DisplayPreset,
@@ -69,6 +72,7 @@ pub enum Action {
     LaunchIndex(usize),
     StopIndex(usize),
     RefreshApps,
+    ChooseApk,
     Quit,
 }
 
@@ -85,6 +89,7 @@ pub struct AndroidLaunchOptions {
     pub preset: DisplayPreset,
     pub cpu: CpuProfile,
     pub data_dir: Option<PathBuf>,
+    pub network: bool,
     pub startup_apk: Option<PathBuf>,
     pub startup_launch: Option<String>,
 }
@@ -116,6 +121,7 @@ pub struct Player {
     pub preset: DisplayPreset,
     pub cpu: CpuProfile,
     pub data_dir: Option<PathBuf>,
+    pub network: bool,
     pub view: ViewMode,
     pub apps: Vec<AppEntry>,
     pub apps_loaded: bool,
@@ -126,6 +132,7 @@ pub struct Player {
     pub scroll_offset: usize,
     pub hover_row: Option<usize>,
     pub hover_refresh: bool,
+    pub hover_install: bool,
     pub notice: Option<String>,
     pub startup_apk: Option<PathBuf>,
     pub startup_launch: Option<String>,
@@ -142,6 +149,8 @@ pub struct Player {
     pub error: Option<String>,
     session_gen: u64,
     busy_rpc: bool,
+    chooser: Option<ApkChooser>,
+    last_network_connected: Option<bool>,
     task_tx: mpsc::SyncSender<TaggedResult>,
     task_rx: mpsc::Receiver<TaggedResult>,
     mem_cache: (Instant, String),
@@ -156,6 +165,7 @@ impl Player {
             preset: DisplayPreset::default_for(profile),
             cpu: CpuProfile::default_for(profile),
             data_dir: None,
+            network: false,
             view: ViewMode::Screen,
             apps: Vec::new(),
             apps_loaded: false,
@@ -166,6 +176,7 @@ impl Player {
             scroll_offset: 0,
             hover_row: None,
             hover_refresh: false,
+            hover_install: false,
             notice: None,
             startup_apk: None,
             startup_launch: None,
@@ -182,6 +193,8 @@ impl Player {
             error: None,
             session_gen: 0,
             busy_rpc: false,
+            chooser: None,
+            last_network_connected: None,
             task_tx,
             task_rx,
             mem_cache: (
@@ -202,6 +215,7 @@ impl Player {
             preset: DisplayPreset::default_for(profile),
             cpu: CpuProfile::default_for(profile),
             data_dir: None,
+            network: false,
             startup_apk: None,
             startup_launch: None,
         })
@@ -216,6 +230,7 @@ impl Player {
         p.preset = opts.preset;
         p.cpu = opts.cpu;
         p.data_dir = opts.data_dir;
+        p.network = opts.network;
         p.view = ViewMode::Library;
         p.apps = games::library_for_edition(opts.profile, &[]);
         p.startup_apk = opts.startup_apk;
@@ -355,11 +370,87 @@ impl Player {
         }
     }
 
+    pub fn app_busy(&self) -> bool {
+        self.loading_apps || self.busy_rpc
+    }
+
+    pub fn rows_enabled(&self) -> bool {
+        self.is_android()
+            && self.view == ViewMode::Library
+            && !self.app_busy()
+            && self.apps_error.is_none()
+            && self.error.is_none()
+    }
+
+    pub fn can_install(&self) -> bool {
+        self.is_android()
+            && !self.app_busy()
+            && self.startup_apk.is_none()
+            && self.chooser.is_none()
+    }
+
+    pub fn choosing_apk(&self) -> bool {
+        self.chooser.is_some()
+    }
+
+    pub fn start_choose_apk(&mut self) {
+        if !self.can_install() {
+            return;
+        }
+        match ApkChooser::spawn() {
+            Ok(chooser) => {
+                self.chooser = Some(chooser);
+                self.hover_install = false;
+            }
+            Err(e) => {
+                self.notice = Some(format!("{e}. Drop the APK onto this window instead."));
+            }
+        }
+    }
+
+    pub fn queue_install(&mut self, path: PathBuf) {
+        if !self.can_install() {
+            self.notice =
+                Some("Finish the current app operation before adding another APK.".into());
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            self.notice =
+                Some("Choose an APK file or a folder containing base.apk and its splits.".into());
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            self.notice = Some(
+                "Symlinked APK paths are not supported. Choose the real file or folder.".into(),
+            );
+            return;
+        }
+        let apk = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"));
+        if !(meta.is_dir() || apk && meta.is_file()) {
+            self.notice =
+                Some("Choose an APK file or a folder containing base.apk and its splits.".into());
+            return;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let hint = if self.running() {
+            "Installing after boot"
+        } else {
+            "Press Space to start and install"
+        };
+        self.notice = Some(format!("{hint}: {name}"));
+        self.startup_apk = Some(path);
+        if self.android_boot_complete() {
+            self.dispatch_app_tasks();
+        }
+    }
+
     pub fn refresh_apps(&mut self) {
         let Some(session) = &self.android else {
             return;
         };
-        if self.loading_apps {
+        if self.app_busy() || !self.android_boot_complete() {
             return;
         }
         self.loading_apps = true;
@@ -377,15 +468,14 @@ impl Player {
     }
 
     pub fn launch_row(&mut self, idx: usize) {
+        if !self.rows_enabled() {
+            return;
+        }
         let Some(entry) = self.apps.get(idx).cloned() else {
             return;
         };
         self.selected_app = idx;
         if self.android.is_none() {
-            self.notice = Some(format!(
-                "Starting Android 12... Install APKs with --apk FILE (package: {})",
-                entry.package
-            ));
             self.press(Button::Power);
             return;
         }
@@ -396,12 +486,9 @@ impl Player {
         }
         if !entry.installed {
             self.notice = Some(format!(
-                "{} is not installed. Run with --persist --apk <file.apk>",
+                "{} is not installed. Press Alt+I to select its APK.",
                 entry.label
             ));
-            return;
-        }
-        if self.busy_rpc {
             return;
         }
         let Some(session) = &self.android else {
@@ -425,7 +512,7 @@ impl Player {
     }
 
     pub fn stop_row(&mut self, idx: usize) {
-        if self.busy_rpc {
+        if self.app_busy() {
             return;
         }
         let Some(entry) = self.apps.get(idx).cloned() else {
@@ -449,8 +536,8 @@ impl Player {
         });
     }
 
-    fn dispatch_startup_tasks(&mut self) {
-        if self.startup_dispatched {
+    fn dispatch_app_tasks(&mut self) {
+        if self.app_busy() {
             return;
         }
         self.startup_dispatched = true;
@@ -468,6 +555,7 @@ impl Player {
         let profile = self.profile;
         let session_gen = self.session_gen;
         self.loading_apps = true;
+        self.busy_rpc = launch.is_some();
         if let Some(p) = &apk {
             self.notice = Some(format!(
                 "Installing {}...",
@@ -559,6 +647,7 @@ impl Player {
                         self.notice = Some(format!("Installed {apk}"));
                     }
                     Err(err) => {
+                        self.busy_rpc = false;
                         self.notice = Some(format!("Install failed: {err}"));
                     }
                 },
@@ -576,6 +665,7 @@ impl Player {
         self.android_frame = None;
         self.android_frame_seq = 0;
         self.last_boot_draw = None;
+        self.last_network_connected = None;
         self.touch_active = false;
         self.pressed_keys.clear();
         self.apps_loaded = false;
@@ -583,6 +673,7 @@ impl Player {
         self.busy_rpc = false;
         self.apps_error = None;
         self.active_app = None;
+        self.notice = None;
         self.startup_dispatched = false;
         self.selected_app = 0;
         self.scroll_offset = 0;
@@ -594,9 +685,25 @@ impl Player {
 
     pub fn poll_android(&mut self) -> bool {
         let mut dirty = self.drain_task_results();
+        if let Some(outcome) = self.chooser.as_ref().and_then(ApkChooser::try_finish) {
+            self.chooser = None;
+            dirty = true;
+            match outcome {
+                ChooseOutcome::Selected(path) => self.queue_install(path),
+                ChooseOutcome::Cancelled => {}
+                ChooseOutcome::Error(e) => {
+                    self.notice = Some(format!("{e}. Drop the APK onto this window instead."));
+                }
+            }
+        }
         let Some(session) = &self.android else {
             return dirty;
         };
+        let net = session.network_enabled.then(|| session.network_connected());
+        if self.last_network_connected != net {
+            self.last_network_connected = net;
+            dirty = true;
+        }
         match session.state() {
             SessionState::Error(err) => {
                 self.reset_android_state();
@@ -625,7 +732,7 @@ impl Player {
                     dirty = true;
                 }
                 if status == "Android 12 ready" && !self.startup_dispatched {
-                    self.dispatch_startup_tasks();
+                    self.dispatch_app_tasks();
                     dirty = true;
                 }
                 dirty || was_booting
@@ -649,6 +756,7 @@ impl Player {
                     ViewMode::Library => ViewMode::Screen,
                 };
                 self.release_inputs();
+                self.focus = None;
                 return;
             }
             Button::Home => {
@@ -708,7 +816,12 @@ impl Player {
             }
             Button::Graphics => self.preset = self.preset.next(),
             Button::Cpu => self.cpu = self.cpu.next(),
-            Button::Power if self.running() => self.stop_vm(),
+            Button::Power if self.running() => {
+                self.stop_vm();
+                if self.is_android() {
+                    self.view = ViewMode::Library;
+                }
+            }
             Button::Power | Button::Restart => {
                 self.stop_vm();
                 match &self.target {
@@ -725,6 +838,7 @@ impl Player {
                             preset: self.preset,
                             cpu: self.cpu,
                             data_dir: self.data_dir.clone(),
+                            network: self.network,
                         };
                         match AndroidSession::start(kernel, root, cfg) {
                             Ok(session) => {
@@ -760,6 +874,7 @@ impl Player {
     }
 
     pub fn stop_vm(&mut self) {
+        self.chooser = None;
         self.machine = None;
         if let Some(mut session) = self.android.take() {
             session.stop();
@@ -791,8 +906,13 @@ impl Player {
             && self.view == ViewMode::Library
             && self.focus.is_none()
             && k == Keycode::Return
-            && !self.apps.is_empty()
         {
+            if !self.rows_enabled() {
+                return None;
+            }
+            if self.apps.is_empty() {
+                return (!self.running()).then_some(Action::Press(Button::Power));
+            }
             return Some(Action::LaunchIndex(self.selected_app));
         }
         let button = match k {

@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=FeatherDroid General
+Icon=featherdroid
 Comment=Lightweight Rust KVM Android 12 emulator (General App Library)
-Exec=sh -c "exec featherdroid --general --persist --android \"/usr/lib/modules/\$(uname -r)/vmlinuz\" \"\${XDG_DATA_HOME:-\$HOME/.local/share}/featherdroid/redroid12.img\""
+Exec=featherdroid --general --player
 Terminal=false
-Categories=System;Emulator;Game;
+Categories=System;Emulator;
 Keywords=android;emulator;kvm;featherdroid;

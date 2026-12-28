@@ -40,6 +40,8 @@ fn main() -> std::io::Result<()> {
         &["-m", "elf_x86_64", "-static", "-s"],
         "init",
     );
+    println!("cargo:rerun-if-changed=guest/apk.rs");
+    println!("cargo:rerun-if-changed=guest/ethernet.rs");
     for name in ["devices", "android"] {
         let source = format!("guest/{name}.rs");
         println!("cargo:rerun-if-changed={source}");

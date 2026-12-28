@@ -84,16 +84,28 @@ pub fn android_stream(
     dpi: u32,
     fps: u32,
     has_userdata: bool,
+    network: bool,
 ) -> Result<(File, Vec<u8>)> {
     const ANDROID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/android-init"));
-    let cfg = format!("{width} {height} {dpi} {fps} {}\n", u8::from(has_userdata));
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let cfg = format!(
+        "{width} {height} {dpi} {fps} {} {} {epoch}\n",
+        u8::from(has_userdata),
+        u8::from(network)
+    );
+    let mut modules = ANDROID_DRIVERS.to_vec();
+    if network {
+        modules.extend_from_slice(&DRIVERS[..3]);
+    }
     build_archive(
         path,
         false,
         Some(cfg.as_bytes()),
         ANDROID,
         &["net/netfilter/nfnetlink.ko.zst"],
-        &ANDROID_DRIVERS,
+        &modules,
     )
 }
 fn read_module(dir: &Path, driver: &str, required: bool) -> Result<Option<Vec<u8>>> {

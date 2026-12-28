@@ -5,7 +5,7 @@ use crate::{
 use featherdroid::Viewport;
 use sdl2::rect::Rect;
 
-pub const SIDE: u32 = 166;
+pub const SIDE: u32 = 206;
 pub const TOP: u32 = 56;
 pub const FOOT: u32 = 44;
 
@@ -60,22 +60,31 @@ impl Layout {
 
     pub fn library_refresh_rect(&self) -> Rect {
         let sw = self.stage_width() as i32;
-        Rect::new((sw - 134).max(28), TOP as i32 + 22, 106, 44)
+        Rect::new((sw - 136).max(28), TOP as i32 + 28, 108, 44)
+    }
+
+    pub fn library_install_rect(&self, running: bool) -> Rect {
+        let right = if running {
+            self.library_refresh_rect().x() - 10
+        } else {
+            self.stage_width() as i32 - 28
+        };
+        Rect::new(right - 152, TOP as i32 + 28, 152, 44)
     }
 
     pub fn library_max_rows(&self) -> usize {
-        let avail = self.h.saturating_sub(TOP + FOOT + 132) as usize;
-        (avail / 66).max(1)
+        let avail = self.h.saturating_sub(TOP + FOOT + 196) as usize;
+        (avail / 78).max(1)
     }
 
     pub fn library_row(&self, visible_idx: usize) -> Rect {
         let width = self.stage_width().saturating_sub(56).max(120);
-        Rect::new(28, TOP as i32 + 116 + visible_idx as i32 * 66, width, 56)
+        Rect::new(28, TOP as i32 + 122 + visible_idx as i32 * 78, width, 70)
     }
 
     pub fn library_stop_rect(&self, visible_idx: usize) -> Rect {
         let row = self.library_row(visible_idx);
-        Rect::new(row.right() - 88, row.y() + 6, 78, 44)
+        Rect::new(row.right() - 88, row.y() + 13, 78, 44)
     }
 
     pub fn hit(&self, x: i32, y: i32, p: &Player) -> Option<Button> {
@@ -87,7 +96,7 @@ impl Layout {
     }
 
     pub fn hit_library_row(&self, x: i32, y: i32, p: &Player) -> Option<usize> {
-        if !p.is_android() || p.view != ViewMode::Library {
+        if !p.rows_enabled() {
             return None;
         }
         let max_rows = self.library_max_rows();
@@ -123,8 +132,15 @@ impl Layout {
             return Some(Action::Press(b));
         }
         if p.is_android() && p.view == ViewMode::Library {
-            if p.android_ready()
-                && !p.loading_apps
+            if p.can_install()
+                && self
+                    .library_install_rect(p.running())
+                    .contains_point((x, y))
+            {
+                return Some(Action::ChooseApk);
+            }
+            if p.android_boot_complete()
+                && !p.app_busy()
                 && self.library_refresh_rect().contains_point((x, y))
             {
                 return Some(Action::RefreshApps);

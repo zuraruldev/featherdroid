@@ -14,8 +14,8 @@ impl DisplayPreset {
     #[must_use]
     pub fn default_for(profile: Profile) -> Self {
         match profile {
-            Profile::Lite => Self::Eco,
-            Profile::General => Self::Balanced,
+            Profile::Lite => Self::Balanced,
+            Profile::General => Self::Hd,
         }
     }
 
@@ -43,7 +43,7 @@ impl DisplayPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::Eco => "Eco 360p",
-            Self::Balanced => "Bal 540p",
+            Self::Balanced => "Balanced 540p",
             Self::Hd => "HD 720p",
             Self::Smooth => "720p 60",
         }

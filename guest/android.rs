@@ -2,7 +2,7 @@
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_long, c_ulong, c_void},
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, Write},
     os::unix::{
         fs::{DirBuilderExt, FileExt, OpenOptionsExt},
         io::{AsRawFd, FromRawFd},
@@ -53,10 +53,15 @@ const OP_INSTALL_CHUNK: u8 = 5;
 const OP_INSTALL_COMMIT: u8 = 6;
 const OP_UNINSTALL_APP: u8 = 7;
 const OP_NATIVE_BRIDGE: u8 = 8;
+const OP_NETWORK: u8 = 11;
 const OP_SYNC: u8 = 9;
 const OP_INSTALL_ABORT: u8 = 10;
+const OP_INSTALL_SET_BEGIN: u8 = 20;
 
 const MAX_CMD_PAYLOAD: usize = 64 << 10;
+mod apk;
+mod ethernet;
+
 const MAX_APK_BYTES: u64 = 512 << 20;
 const STAGING_DIR: &str = "/data/local/fd-staging";
 const STAGING_APK: &str = "/data/local/fd-staging/install.apk";
@@ -179,6 +184,8 @@ struct StreamConfig {
     dpi: u32,
     fps: u32,
     userdata: bool,
+    network: bool,
+    epoch: i64,
 }
 
 fn read_stream_config() -> Option<StreamConfig> {
@@ -190,6 +197,8 @@ fn read_stream_config() -> Option<StreamConfig> {
         dpi: parts.next()?.parse().ok()?,
         fps: parts.next()?.parse().ok()?,
         userdata: parts.next().is_some_and(|v| v == "1"),
+        network: parts.next()? == "1",
+        epoch: parts.next()?.parse().ok()?,
     };
     if !(64..=1920).contains(&cfg.width)
         || !(64..=1080).contains(&cfg.height)
@@ -212,7 +221,20 @@ fn root(stream: Option<StreamConfig>) {
             load(name, c"");
         }
     }
+    if let Some(cfg) = stream {
+        // Linux x86-64 timespec is two consecutive signed longs. No emulated RTC is present.
+        let now = [cfg.epoch, 0_i64];
+        // SAFETY: clock_settime(CLOCK_REALTIME) runs only in guest PID 1 with a live timespec.
+        check(
+            unsafe { syscall(227, 0, now.as_ptr()) } == 0,
+            "set guest clock",
+        );
+    }
     let mmio = match stream {
+        Some(cfg) if cfg.userdata && cfg.network => {
+            c"device=4K@0xd0000000:5 device=4K@0xd0001000:10 device=4K@0xd0002000:11 device=4K@0xd0003000:12"
+        }
+        Some(cfg) if cfg.network => c"device=4K@0xd0000000:5 device=4K@0xd0001000:10 device=4K@0xd0002000:11",
         Some(cfg) if cfg.userdata => {
             c"device=4K@0xd0000000:5 device=4K@0xd0001000:10 device=4K@0xd0002000:11"
         }
@@ -220,6 +242,9 @@ fn root(stream: Option<StreamConfig>) {
         None => c"device=4K@0xd0000000:5",
     };
     load("virtio_mmio", mmio);
+    if stream.is_some_and(|c| c.network) {
+        ethernet::configure();
+    }
     fs::create_dir("/android").unwrap();
     mount_guest(c"/dev/vda", c"/android", c"ext4", 0);
     if stream.is_some_and(|c| c.userdata) {
@@ -576,7 +601,6 @@ fn stream_frames(cfg: StreamConfig, tx: Arc<Mutex<File>>, stop: Arc<AtomicBool>)
         let Some(mut sock) = connect_retry("/ipc/hwcomposer.sock", &stop) else {
             break;
         };
-        send_status(&tx, "Display connected");
         while !stop.load(Ordering::Acquire) {
             if sock.read_exact(&mut handle).is_err() {
                 break;
@@ -747,6 +771,44 @@ fn list_apps() -> (bool, String) {
     (true, lines.join("\n"))
 }
 
+fn network_check() -> (bool, String) {
+    // Use Android's own resolver and TCP stack, not the bootstrap's static glibc resolver.
+    let probe = r#"printf 'GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\nConnection: close\r\n\r\n' | timeout 6 toybox nc -w 5 connectivitycheck.gstatic.com 80 | head -n 1"#;
+    let mut report = String::new();
+    for _ in 0..3 {
+        let (_, result) = run_android_cmd("/system/bin/sh", &["-c", probe]);
+        if result
+            .lines()
+            .any(|l| l.starts_with("HTTP/1.") && l.split_whitespace().nth(1) == Some("204"))
+        {
+            let boot = property("sys.boot_completed");
+            let (_, connectivity) = run_android_cmd(
+                "/system/bin/sh",
+                &[
+                    "-c",
+                    "dumpsys connectivity | grep 'NetworkAgentInfo.*Ethernet CONNECTED' | grep -o VALIDATED | head -1",
+                ],
+            );
+            return (
+                true,
+                format!(
+                    "guest DNS and TCP passed (HTTP 204); sys.boot_completed={boot} {connectivity}"
+                ),
+            );
+        }
+        report = result;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let (_, details) = run_android_cmd(
+        "/system/bin/sh",
+        &[
+            "-c",
+            "ip -s link show eth0; ip neigh; dumpsys dnsresolver | head -23; date",
+        ],
+    );
+    (false, format!("{report}\n{details}"))
+}
+
 fn native_bridge_info() -> (bool, String) {
     let bridge = property("ro.dalvik.vm.native.bridge");
     let abis = property("ro.product.cpu.abilist");
@@ -822,63 +884,9 @@ fn launch_android_pkg(pkg: &str) -> (bool, String) {
     )
 }
 
-fn open_staging_apk() -> io::Result<File> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(STAGING_DIR)?;
-    let dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
-        .open(STAGING_DIR)?;
-    // SAFETY: root-only staging directory owned by PID 1 helper (uid 0, gid 0, mode 0700).
-    unsafe {
-        if fchown(dir.as_raw_fd(), 0, 0) != 0 || fchmod(dir.as_raw_fd(), 0o700) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    let _ = fs::remove_file(STAGING_APK);
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
-        .open(STAGING_APK)
-}
-
-fn install_staged_file(mut file: File, total: u64) -> (bool, String) {
-    if let Err(e) = file.seek(SeekFrom::Start(0)) {
-        return (false, format!("cannot rewind staged APK: {e}"));
-    }
-    let size_arg = total.to_string();
-    match Command::new("/system/bin/cmd")
-        .args(["package", "install", "-r", "-S", &size_arg])
-        .stdin(std::process::Stdio::from(file))
-        .env("PATH", "/system/bin:/vendor/bin")
-        .env("ANDROID_ROOT", "/system")
-        .env("ANDROID_DATA", "/data")
-        .output()
-    {
-        Ok(out) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            if !err.is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&err);
-            }
-            let ok = out.status.success() && text.lines().any(|l| l.trim() == "Success");
-            (ok, text)
-        }
-        Err(e) => (false, format!("cmd package install: {e}")),
-    }
-}
-
 fn spawn_cmd_worker(tx: Arc<Mutex<File>>, rx: mpsc::Receiver<CmdReq>) {
     std::thread::spawn(move || {
-        let mut apk_file: Option<(File, u64, u64)> = None;
+        let mut install = None;
         while let Ok(req) = rx.recv() {
             let (ok, body) = match req.op {
                 OP_LIST_APPS => list_apps(),
@@ -903,78 +911,15 @@ fn spawn_cmd_worker(tx: Arc<Mutex<File>>, rx: mpsc::Receiver<CmdReq>) {
                     }
                     _ => (false, "invalid package name".into()),
                 },
-                OP_INSTALL_BEGIN => {
-                    apk_file = None;
-                    let _ = fs::remove_file(STAGING_APK);
-                    if req.payload.len() != 8 {
-                        (false, "invalid install header".into())
-                    } else {
-                        let total = u64::from_le_bytes(req.payload[..8].try_into().unwrap());
-                        if total <= 4 || total > MAX_APK_BYTES {
-                            (false, "APK size out of range (5 bytes..512 MiB)".into())
-                        } else {
-                            match open_staging_apk() {
-                                Ok(f) => {
-                                    apk_file = Some((f, 0, total));
-                                    (true, "staging ready".into())
-                                }
-                                Err(e) => (false, format!("cannot stage APK: {e}")),
-                            }
-                        }
-                    }
-                }
-                OP_INSTALL_CHUNK => match apk_file.as_mut() {
-                    Some((f, written, total)) => {
-                        let next = written.saturating_add(req.payload.len() as u64);
-                        if next > *total {
-                            apk_file = None;
-                            let _ = fs::remove_file(STAGING_APK);
-                            (false, "APK chunk exceeds declared size".into())
-                        } else if let Err(e) = f.write_all(&req.payload) {
-                            apk_file = None;
-                            let _ = fs::remove_file(STAGING_APK);
-                            (false, format!("APK write failed: {e}"))
-                        } else {
-                            *written = next;
-                            (true, String::new())
-                        }
-                    }
-                    None => (false, "no active APK install session".into()),
-                },
-                OP_INSTALL_COMMIT => match apk_file.take() {
-                    Some((mut f, written, total)) => {
-                        let synced = f.flush().and_then(|()| f.sync_data());
-                        let res = if let Err(e) = synced {
-                            drop(f);
-                            (false, format!("APK sync failed: {e}"))
-                        } else if written != total {
-                            drop(f);
-                            (false, format!("incomplete APK: {written}/{total} bytes"))
-                        } else {
-                            let out = install_staged_file(f, total);
-                            if out.0 {
-                                let _ = run_android_cmd("/system/bin/sync", &[]);
-                            }
-                            out
-                        };
-                        let _ = fs::remove_file(STAGING_APK);
-                        res
-                    }
-                    None => (false, "no active APK install session".into()),
-                },
-                OP_INSTALL_ABORT => {
-                    apk_file = None;
-                    let _ = fs::remove_file(STAGING_APK);
-                    (true, "aborted".into())
-                }
+                OP_INSTALL_BEGIN | OP_INSTALL_SET_BEGIN | OP_INSTALL_CHUNK | OP_INSTALL_COMMIT
+                | OP_INSTALL_ABORT => apk::handle(&mut install, req.op, &req.payload),
                 OP_SYNC => run_android_cmd("/system/bin/sync", &[]),
+                OP_NETWORK => network_check(),
                 OP_NATIVE_BRIDGE => native_bridge_info(),
                 _ => (false, format!("unknown command op {}", req.op)),
             };
             send_reply(&tx, req.req_id, ok, &body);
         }
-        drop(apk_file);
-        let _ = fs::remove_file(STAGING_APK);
     });
 }
 
@@ -1147,6 +1092,10 @@ fn main() {
     ];
     if let Some(cfg) = stream {
         args.push("androidboot.use_redroid_stream=1".to_owned());
+        if cfg.network {
+            args.push("androidboot.redroid_net_ndns=1".into());
+            args.push("androidboot.redroid_net_dns1=10.0.2.3".into());
+        }
         args.push(format!("androidboot.redroid_width={}", cfg.width));
         args.push(format!("androidboot.redroid_height={}", cfg.height));
         args.push(format!("androidboot.redroid_dpi={}", cfg.dpi));

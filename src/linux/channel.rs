@@ -31,6 +31,9 @@ pub const OP_UNINSTALL_APP: u8 = 7;
 pub const OP_NATIVE_BRIDGE: u8 = 8;
 pub const OP_SYNC: u8 = 9;
 pub const OP_INSTALL_ABORT: u8 = 10;
+pub const OP_NETWORK: u8 = 11;
+// Base first, followed by the split sizes, each encoded as a little-endian u64.
+pub const OP_INSTALL_SET_BEGIN: u8 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=FeatherDroid Lite
+Icon=featherdroid
 Comment=Low-RAM Rust KVM Android 12 launcher for Magic Chess: Go Go and Seven Knights Idle Adventure
-Exec=sh -c "exec featherdroid --lite --persist --android \"/usr/lib/modules/\$(uname -r)/vmlinuz\" \"\${XDG_DATA_HOME:-\$HOME/.local/share}/featherdroid/redroid12.img\""
+Exec=featherdroid --lite --player
 Terminal=false
 Categories=Game;Emulator;
 Keywords=android;emulator;kvm;lite;magic chess;seven knights;

@@ -15,7 +15,7 @@ fn system_info_and_android_cli_validation() {
         String::from_utf8_lossy(&info.stderr)
     );
     let stdout = String::from_utf8(info.stdout).unwrap();
-    assert!(stdout.contains("FeatherDroid v1.0.0"), "{stdout}");
+    assert!(stdout.contains("FeatherDroid v1.1.0"), "{stdout}");
     assert!(stdout.contains("KVM (/dev/kvm):"), "{stdout}");
     assert!(stdout.contains("Edition General:"), "{stdout}");
     assert!(stdout.contains("Edition Lite:"), "{stdout}");
@@ -112,7 +112,7 @@ fn android_stream_renders_frames_and_accepts_input() {
         text.contains("Android 12 frames=") && text.contains("clean stop in"),
         "{text}"
     );
-    assert!(fs::read(&shot).unwrap().starts_with(b"P6\n640 360\n255\n"));
+    assert!(fs::read(&shot).unwrap().starts_with(b"P6\n960 540\n255\n"));
 }
 
 #[test]
@@ -141,6 +141,7 @@ fn android_app_check_persistence_and_native_bridge() {
     let gen_text = String::from_utf8(gen_out.stdout).unwrap();
     assert!(
         gen_text.contains("General:")
+            && gen_text.contains("1280x720@30")
             && gen_text.contains("general-userdata.img")
             && gen_text.contains("launch=com.android.settings(")
             && gen_text.contains("native_bridge:"),
@@ -148,7 +149,7 @@ fn android_app_check_persistence_and_native_bridge() {
     );
     assert!(data_dir.path().join("general-userdata.img").is_file());
 
-    // Lite edition: separate lite-userdata.img, 1536 MiB, Eco preset & CPU, clean stop.
+    // Lite edition: separate lite-userdata.img, 1536 MiB, balanced display & Eco CPU, clean stop.
     let lite_out = player()
         .args(["--lite", "--android-app-check"])
         .arg(&kernel)
@@ -165,6 +166,7 @@ fn android_app_check_persistence_and_native_bridge() {
     let lite_text = String::from_utf8(lite_out.stdout).unwrap();
     assert!(
         lite_text.contains("Lite:")
+            && lite_text.contains("960x540@30")
             && lite_text.contains("1536 MiB")
             && lite_text.contains("lite-userdata.img")
             && lite_text.contains("native_bridge:"),
@@ -206,4 +208,33 @@ fn android_framework_responds_in_both_profiles() {
         let after = fs::metadata(&image).unwrap();
         assert_eq!((after.modified().unwrap(), after.len()), before);
     }
+}
+
+#[test]
+fn network_check_is_explicit_and_isolated_from_diagnostics() {
+    let help = player().arg("--help").output().unwrap();
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("--android-net-check"));
+    assert!(help.contains("--offline"));
+    for args in [
+        vec!["--offline", "--check"],
+        vec!["--android-net-check", "k", "r", "--offline"],
+        vec!["--android-net-check", "k", "r", "--apk", "app.apk"],
+        vec!["--android", "k", "r", "--offline", "--offline"],
+    ] {
+        assert!(!player().args(args).output().unwrap().status.success());
+    }
+}
+
+#[test]
+fn desktop_player_uses_the_installed_image_and_keeps_data() {
+    let root = tempfile::tempdir().unwrap();
+    let out = player()
+        .env("XDG_DATA_HOME", root.path())
+        .args(["--lite", "--player"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("redroid12.img"));
+    assert!(!root.path().join("featherdroid/lite-userdata.img").exists());
 }

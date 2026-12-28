@@ -3,7 +3,9 @@ use fontdue::{Font, FontSettings, Metrics};
 use sdl2::{
     pixels::{Color, PixelFormatEnum},
     rect::Rect,
-    render::{BlendMode, Texture, TextureCreator, WindowCanvas},
+    render::{BlendMode, ScaleMode, Texture, TextureCreator, WindowCanvas},
+    rwops::RWops,
+    surface::Surface,
     video::WindowContext,
 };
 use std::collections::HashMap;
@@ -14,12 +16,21 @@ struct Label<'a> {
     width: u32,
     texture: Texture<'a>,
 }
-const LABEL_LIMIT: usize = 24;
+const LABEL_LIMIT: usize = 96;
+
+pub fn icon() -> Result<Surface<'static>> {
+    let mut data = RWops::from_bytes(include_bytes!("../packaging/featherdroid.bmp"))
+        .map_err(anyhow::Error::msg)?;
+    Surface::load_bmp_rw(&mut data).map_err(anyhow::Error::msg)
+}
+
 pub struct Text<'a> {
     creator: &'a TextureCreator<WindowContext>,
     labels: Vec<Label<'a>>,
     frame: Option<Texture<'a>>,
     font: Font,
+    bold: Option<Font>,
+    logo: Texture<'a>,
     glyphs: HashMap<(char, u16), (Metrics, Vec<u8>)>,
 }
 impl<'a> Text<'a> {
@@ -34,7 +45,17 @@ impl<'a> Text<'a> {
             .find_map(|p| std::fs::read(p).ok())
             .context("Install DejaVu Sans or Noto Sans for the player window")?;
         let font = Font::from_bytes(bytes, FontSettings::default()).map_err(anyhow::Error::msg)?;
+        let bold = paths
+            .iter()
+            .map(|p| p.replace("-Regular", "").replace(".ttf", "-Bold.ttf"))
+            .find_map(|path| {
+                Font::from_bytes(std::fs::read(path).ok()?, FontSettings::default()).ok()
+            });
+        let mut logo = creator.create_texture_from_surface(icon()?)?;
+        logo.set_scale_mode(ScaleMode::Linear);
         Ok(Self {
+            logo,
+            bold,
             creator,
             labels: Vec::new(),
             frame: None,
@@ -42,12 +63,22 @@ impl<'a> Text<'a> {
             glyphs: HashMap::new(),
         })
     }
+    pub fn logo(&self, c: &mut WindowCanvas, rect: Rect) -> Result<()> {
+        c.copy(&self.logo, None, rect).map_err(anyhow::Error::msg)
+    }
     pub fn screen(&mut self, w: u32, h: u32, format: PixelFormatEnum) -> Result<&mut Texture<'a>> {
         if self.frame.as_ref().is_none_or(|tex| {
             let q = tex.query();
             (q.width, q.height, q.format) != (w, h, format)
         }) {
-            self.frame = Some(self.creator.create_texture_streaming(format, w, h)?);
+            let mut tex = self.creator.create_texture_streaming(format, w, h)?;
+            let mode = if format == PixelFormatEnum::ABGR8888 {
+                ScaleMode::Linear
+            } else {
+                ScaleMode::Nearest
+            };
+            tex.set_scale_mode(mode);
+            self.frame = Some(tex);
         }
         self.frame.as_mut().context("framebuffer unavailable")
     }
@@ -61,7 +92,7 @@ impl<'a> Text<'a> {
         for word in body.split_inclusive(' ') {
             let length = word
                 .chars()
-                .map(|c| self.font.metrics(c, size.into()).advance_width.round())
+                .map(|c| self.font.metrics(c, size.into()).advance_width)
                 .sum::<f32>();
             if !line.is_empty() && used + length + 3. > width as f32 {
                 out.push(std::mem::take(&mut line));
@@ -75,13 +106,19 @@ impl<'a> Text<'a> {
     }
     fn bitmap(&mut self, s: &str, size: u16, width: usize) -> Vec<u8> {
         let mut pixels = vec![0; width * (size as usize + 10) * 4];
-        let mut pen = 1i32;
-        for c in s.chars() {
+        let mut pen = 1.0_f32;
+        let font = if size >= 16 {
+            self.bold.as_ref().unwrap_or(&self.font)
+        } else {
+            &self.font
+        };
+        let value = fit_label(font, s, size.into(), width);
+        for c in value.chars() {
             let (m, alpha) = self
                 .glyphs
                 .entry((c, size))
-                .or_insert_with(|| self.font.rasterize(c, size.into()));
-            let left = pen + m.xmin;
+                .or_insert_with(|| font.rasterize(c, size.into()));
+            let left = pen.round() as i32 + m.xmin;
             let top = i32::from(size) - m.ymin - m.height as i32;
             if left + m.width as i32 > width as i32 {
                 break;
@@ -96,7 +133,7 @@ impl<'a> Text<'a> {
                     }
                 }
             }
-            pen += m.advance_width.round() as i32;
+            pen += m.advance_width;
         }
         pixels
     }
@@ -142,4 +179,21 @@ impl<'a> Text<'a> {
         c.copy(tex, None, Rect::new(at.0, at.1, width, h))
             .map_err(|e| anyhow!(e))
     }
+}
+
+fn fit_label<'a>(font: &Font, text: &'a str, size: f32, width: usize) -> std::borrow::Cow<'a, str> {
+    let max = width.saturating_sub(2) as f32;
+    let ellipsis = font.metrics('…', size).advance_width;
+    let mut used = 0.;
+    let mut truncate = 0;
+    for (idx, ch) in text.char_indices() {
+        used += font.metrics(ch, size).advance_width;
+        if used + ellipsis <= max {
+            truncate = idx + ch.len_utf8();
+        }
+        if used > max {
+            return format!("{}…", text[..truncate].trim_end()).into();
+        }
+    }
+    text.into()
 }
