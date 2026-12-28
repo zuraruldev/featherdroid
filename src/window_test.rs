@@ -152,3 +152,112 @@ fn system_shortcuts_never_trigger_power_or_profile_changes() {
     p.press(Button::Profile);
     assert_eq!(p.hover, Some(Button::Profile));
 }
+
+#[test]
+#[ignore = "requires KVM, SDL video, trusted Arch kernel, and local ReDroid 12 image"]
+fn android_desktop_round_trip() -> Result<()> {
+    let kernel = PathBuf::from(std::env::var_os("FEATHERDROID_TEST_KERNEL").unwrap());
+    let image = PathBuf::from(std::env::var_os("FEATHERDROID_ANDROID_IMAGE").unwrap());
+    let s = sdl2::init().map_err(sdl)?;
+    let win = s
+        .video()
+        .map_err(sdl)?
+        .window("FeatherDroid | Android 12", 1126, 640)
+        .hidden()
+        .build()?;
+    let mut c = win.into_canvas().software().build()?;
+    let creator = c.texture_creator();
+    let mut t = Text::load(&creator)?;
+    let mut p = Player::new_android(Profile::Lite, kernel, image);
+    paint(&mut c, &mut t, &p)?;
+    capture(&c, "android-off")?;
+
+    // Start Android via Power button click
+    activate(&mut c, &mut p, click(1020, 90))?;
+    assert!(p.android.is_some(), "{:?}", p.error);
+    paint(&mut c, &mut t, &p)?;
+    capture(&c, "android-booting")?;
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while Instant::now() < deadline {
+        p.poll_android();
+        assert!(p.error.is_none(), "{:?}", p.error);
+        let ready = p.android.as_ref().is_some_and(|s| {
+            matches!(
+                s.state(),
+                SessionState::Running { ref status, .. } if status == "Android 12 ready"
+            )
+        });
+        if ready
+            && let Some(frame) = &p.android_frame
+            && crate::linux::session::frame_is_non_blank(frame)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(p.android_ready() && p.android_frame.is_some());
+    std::thread::sleep(Duration::from_millis(3500));
+    p.poll_android();
+    paint(&mut c, &mut t, &p)?;
+    capture(&c, "android-home")?;
+
+    // Tap the Gallery icon (34% x, 71% y) inside the Android viewport and verify app opens
+    let before = p.android_frame.as_ref().unwrap().clone();
+    let l = Layout::new(c.window().size());
+    let vx = (l.viewport.x + l.viewport.width * 34 / 100) as i32;
+    let vy = (l.viewport.y + l.viewport.height * 71 / 100) as i32;
+    activate(&mut c, &mut p, click(vx, vy))?;
+    std::thread::sleep(Duration::from_millis(80));
+    let up = Event::MouseButtonUp {
+        timestamp: 0,
+        window_id: 1,
+        which: 0,
+        mouse_btn: MouseButton::Left,
+        clicks: 1,
+        x: vx,
+        y: vy,
+    };
+    activate(&mut c, &mut p, up)?;
+
+    let change_deadline = Instant::now() + Duration::from_secs(5);
+    let mut changed = false;
+    while Instant::now() < change_deadline {
+        p.poll_android();
+        if p.android_frame
+            .as_ref()
+            .is_some_and(|f| crate::linux::session::frames_differ_significantly(&before, f))
+        {
+            changed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(changed, "Android desktop display did not open app on tap");
+    std::thread::sleep(Duration::from_millis(600));
+    p.poll_android();
+    paint(&mut c, &mut t, &p)?;
+    capture(&c, "android-gallery")?;
+
+    // Click Home button on the right control rail, verify screen transitions back, then stop cleanly
+    let gallery_frame = p.android_frame.as_ref().unwrap().clone();
+    let home = l.button(Button::Home);
+    activate(&mut c, &mut p, click(home.x() + 20, home.y() + 20))?;
+    let home_deadline = Instant::now() + Duration::from_secs(4);
+    let mut returned = false;
+    while Instant::now() < home_deadline {
+        p.poll_android();
+        if p.android_frame
+            .as_ref()
+            .is_some_and(|f| crate::linux::session::frames_differ_significantly(&gallery_frame, f))
+        {
+            returned = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(returned, "Home button did not return from Gallery");
+    activate(&mut c, &mut p, click(1020, 90))?;
+    assert!(p.android.is_none());
+    Ok(())
+}

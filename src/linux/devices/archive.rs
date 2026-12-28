@@ -14,9 +14,10 @@ const DRIVERS: [&str; 5] = [
     "drivers/virtio/virtio_input.ko.zst",
     "drivers/virtio/virtio_mmio.ko.zst",
 ];
-const ANDROID_DRIVERS: [&str; 22] = [
+const ANDROID_DRIVERS: [&str; 23] = [
     "drivers/virtio/virtio_mmio.ko.zst",
     "drivers/block/loop.ko.zst",
+    "drivers/input/misc/uinput.ko.zst",
     "drivers/net/dummy.ko.zst",
     "net/xfrm/xfrm_algo.ko.zst",
     "net/xfrm/xfrm_user.ko.zst",
@@ -63,13 +64,32 @@ fn open_package(path: &Path) -> Result<(PathBuf, File)> {
     Ok((dir.to_owned(), file))
 }
 pub fn build(path: &Path, verify: bool) -> Result<(File, Vec<u8>)> {
-    build_archive(path, verify, INIT, &[], &DRIVERS)
+    build_archive(path, verify, None, INIT, &[], &DRIVERS)
 }
 pub fn android(path: &Path) -> Result<(File, Vec<u8>)> {
     const ANDROID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/android-init"));
     build_archive(
         path,
         false,
+        None,
+        ANDROID,
+        &["net/netfilter/nfnetlink.ko.zst"],
+        &ANDROID_DRIVERS,
+    )
+}
+pub fn android_stream(
+    path: &Path,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    fps: u32,
+) -> Result<(File, Vec<u8>)> {
+    const ANDROID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/android-init"));
+    let cfg = format!("{width} {height} {dpi} {fps}\n");
+    build_archive(
+        path,
+        false,
+        Some(cfg.as_bytes()),
         ANDROID,
         &["net/netfilter/nfnetlink.ko.zst"],
         &ANDROID_DRIVERS,
@@ -97,6 +117,7 @@ fn read_module(dir: &Path, driver: &str, required: bool) -> Result<Option<Vec<u8
 fn build_archive(
     path: &Path,
     verify: bool,
+    stream: Option<&[u8]>,
     init: &[u8],
     optional_prefix: &[&str],
     drivers: &[&str],
@@ -116,6 +137,9 @@ fn build_archive(
     append(&mut archive, "init", init, 0o100755)?;
     if verify {
         append(&mut archive, "verify", &[], 0o100400)?;
+    }
+    if let Some(cfg) = stream {
+        append(&mut archive, "stream", cfg, 0o100400)?;
     }
     let mut modules = String::new();
     for (driver, required) in optional_prefix

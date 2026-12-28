@@ -156,7 +156,7 @@ fn android_cow_keeps_source_unchanged_and_enforces_capacity() -> Result<()> {
     let base = tempfile::tempfile()?;
     base.set_len(32 << 20)?;
     base.write_all_at(&[42; 8192], 16 << 20)?;
-    let mut disk = Backing::overlay_with_cap(&base, 3)?;
+    let mut disk = Backing::overlay_with_cap(&base, None, 3)?;
     // Partial write spanning two pages
     disk.write((16 << 20) + 3584, &[17; 1024])?;
     // Second partial write on already-dirty page preserves earlier bytes
@@ -200,5 +200,37 @@ fn block_advertises_a_transfer_that_fits_the_queue() -> Result<()> {
     assert_eq!(u64::from_le_bytes(cfg[..8].try_into()?), 8388608);
     assert_eq!(u32::from_le_bytes(cfg[8..12].try_into()?), 128 * 1024);
     assert_eq!(u32::from_le_bytes(cfg[12..16].try_into()?), 4);
+    Ok(())
+}
+
+#[test]
+fn console_queues_transfer_frames_and_host_input() -> Result<()> {
+    use crate::linux::channel::{ConsoleInbox, Decoder, GuestMessage, encode_guest};
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)])?;
+    let d = Transport::new(Kind::Console)?;
+    assert_eq!(d.register(VIRTIO_MMIO_DEVICE_ID), 3);
+
+    // TX queue: guest -> host coalesced framed status messages
+    let mut wire = encode_guest(&GuestMessage::Status("Booting".into()))?;
+    wire.extend_from_slice(&encode_guest(&GuestMessage::Status(
+        "Android 12 ready".into(),
+    ))?);
+    mem.write_slice(&wire, GuestAddress(0x4000))?;
+    let mut txq = queue_with(&mem, &[Descriptor::new(0x4000, wire.len() as u32, 0, 0)])?;
+    let mut dec = Decoder::default();
+    let mut inbox = ConsoleInbox::default();
+    assert!(console::service_tx(&mut txq, &mem, &mut dec, &mut inbox)?);
+    assert_eq!(inbox.status.as_deref(), Some("Android 12 ready"));
+    assert_eq!(txq.next_used(), 1);
+
+    // RX queue: host -> guest chunked across writable descriptor
+    let mut rxq = queue_with(&mem, &[Descriptor::new(0x5000, 8, 2, 0)])?;
+    let mut pending: VecDeque<u8> = b"0123456789".iter().copied().collect();
+    assert!(console::service_rx(&mut rxq, &mem, &mut pending)?);
+    let mut got = [0u8; 8];
+    mem.read_slice(&mut got, GuestAddress(0x5000))?;
+    assert_eq!(&got, b"01234567");
+    assert_eq!(pending.len(), 2);
+    assert!(!console::service_rx(&mut rxq, &mem, &mut pending)?);
     Ok(())
 }

@@ -1,14 +1,17 @@
 pub(super) mod archive;
 mod backing;
 pub(super) use backing::Backing;
+mod console;
 mod disk;
 mod packet;
 mod ring;
 #[cfg(test)]
 mod tests;
 mod transport;
+use crate::linux::channel::{ConsoleInbox, Decoder};
 use anyhow::{Context, Result, ensure};
 use kvm_ioctls::VmFd;
+use std::collections::VecDeque;
 
 use transport::{Kind, Transport};
 use virtio_queue::QueueT;
@@ -16,11 +19,16 @@ use vm_memory::GuestMemoryMmap;
 
 const FIRST: u64 = 0xd000_0000;
 const IRQS: [u32; 3] = [5, 10, 11];
+const MAX_CONSOLE_IN: usize = 256 << 10;
+
 pub struct Bus<'a> {
     vm: &'a VmFd,
     mem: &'a GuestMemoryMmap,
     file: Backing<'a>,
     devices: Vec<Transport>,
+    console_decoder: Decoder,
+    console_inbox: ConsoleInbox,
+    console_in: VecDeque<u8>,
     pub injected: bool,
 }
 impl<'a> Bus<'a> {
@@ -42,6 +50,9 @@ impl<'a> Bus<'a> {
                 Transport::new(Kind::Keyboard)?,
             ],
             file,
+            console_decoder: Decoder::default(),
+            console_inbox: ConsoleInbox::default(),
+            console_in: VecDeque::new(),
             injected: false,
         })
     }
@@ -54,8 +65,57 @@ impl<'a> Bus<'a> {
                 size: file.size(),
             })?],
             file,
+            console_decoder: Decoder::default(),
+            console_inbox: ConsoleInbox::default(),
+            console_in: VecDeque::new(),
             injected: false,
         })
+    }
+    pub fn android_stream(
+        vm: &'a VmFd,
+        mem: &'a GuestMemoryMmap,
+        file: Backing<'a>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        Ok(Self {
+            vm,
+            mem,
+            devices: vec![
+                Transport::new(Kind::Block {
+                    readonly: false,
+                    size: file.size(),
+                })?,
+                Transport::new(Kind::Console)?,
+            ],
+            file,
+            console_decoder: Decoder::with_expected_frame(width, height),
+            console_inbox: ConsoleInbox::default(),
+            console_in: VecDeque::new(),
+            injected: false,
+        })
+    }
+    pub fn console_rx_room(&self) -> usize {
+        MAX_CONSOLE_IN.saturating_sub(self.console_in.len())
+    }
+    pub fn queue_console_rx(&mut self, bytes: &[u8]) {
+        let take = bytes.len().min(self.console_rx_room());
+        self.console_in.extend(&bytes[..take]);
+    }
+    pub fn flush_console_rx(&mut self) -> Result<()> {
+        let Some(dev) = self.devices.get_mut(1) else {
+            return Ok(());
+        };
+        if !matches!(dev.kind, Kind::Console) || !dev.active() {
+            return Ok(());
+        }
+        if console::service_rx(&mut dev.queues[0], self.mem, &mut self.console_in)? {
+            self.signal(1)?;
+        }
+        Ok(())
+    }
+    pub fn take_inbox(&mut self) -> ConsoleInbox {
+        std::mem::take(&mut self.console_inbox)
     }
     fn locate(&self, addr: u64) -> Option<(usize, u32)> {
         let relative = addr.checked_sub(FIRST)?;
@@ -94,6 +154,15 @@ impl<'a> Bus<'a> {
                 }
                 done
             }
+            (Kind::Console, 0) => {
+                console::service_rx(&mut d.queues[0], self.mem, &mut self.console_in)?
+            }
+            (Kind::Console, 1) => console::service_tx(
+                &mut d.queues[1],
+                self.mem,
+                &mut self.console_decoder,
+                &mut self.console_inbox,
+            )?,
             _ => false,
         };
         if done {
@@ -108,7 +177,10 @@ impl<'a> Bus<'a> {
         Ok(())
     }
     pub fn inject(&mut self) -> Result<()> {
-        let keyboard = &mut self.devices[2];
+        let keyboard = self
+            .devices
+            .get_mut(2)
+            .context("keyboard is not attached")?;
         ensure!(keyboard.active() && !self.injected, "keyboard is not ready");
         let q = &mut keyboard.queues[0];
         for event in [

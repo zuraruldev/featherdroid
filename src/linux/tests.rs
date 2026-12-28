@@ -143,4 +143,11 @@ fn android_needs_ordered_guest_evidence() {
 
     let mut failed = serial::Log::android();
     assert!(writeln!(failed, "FD_ANDROID_FAILED").is_err());
+
+    let mut stream = serial::Log::streaming();
+    for _ in 0..400 {
+        writeln!(stream, "normal android log line 0123456789abcdef").unwrap();
+    }
+    assert!(stream.tail().contains("normal android log line"));
+    assert!(writeln!(stream, "Kernel panic - not syncing: boom").is_err());
 }

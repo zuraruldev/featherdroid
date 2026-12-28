@@ -35,12 +35,22 @@ impl<'a> Backing<'a> {
         })
     }
     pub fn overlay(base: &'a File) -> Result<Self> {
-        Self::overlay_with_cap(base, MAX_OVERLAY_PAGES)
+        Self::overlay_in(base, None)
     }
-    pub(crate) fn overlay_with_cap(base: &'a File, max_pages: usize) -> Result<Self> {
+    pub fn overlay_in(base: &'a File, dir: Option<&std::path::Path>) -> Result<Self> {
+        Self::overlay_with_cap(base, dir, MAX_OVERLAY_PAGES)
+    }
+    pub(crate) fn overlay_with_cap(
+        base: &'a File,
+        dir: Option<&std::path::Path>,
+        max_pages: usize,
+    ) -> Result<Self> {
         let disk = Self::direct(base)?;
         let pages = usize::try_from(disk.size / PAGE_U64)?;
-        let file = tempfile::tempfile()?;
+        let file = match dir {
+            Some(d) => tempfile::tempfile_in(d)?,
+            None => tempfile::tempfile()?,
+        };
         Ok(Self {
             overlay: Some(Overlay {
                 file,

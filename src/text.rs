@@ -42,16 +42,12 @@ impl<'a> Text<'a> {
             glyphs: HashMap::new(),
         })
     }
-    pub fn screen(&mut self, w: u32, h: u32) -> Result<&mut Texture<'a>> {
+    pub fn screen(&mut self, w: u32, h: u32, format: PixelFormatEnum) -> Result<&mut Texture<'a>> {
         if self.frame.as_ref().is_none_or(|tex| {
             let q = tex.query();
-            (q.width, q.height) != (w, h)
+            (q.width, q.height, q.format) != (w, h, format)
         }) {
-            self.frame = Some(self.creator.create_texture_streaming(
-                PixelFormatEnum::RGB888,
-                w,
-                h,
-            )?);
+            self.frame = Some(self.creator.create_texture_streaming(format, w, h)?);
         }
         self.frame.as_mut().context("framebuffer unavailable")
     }

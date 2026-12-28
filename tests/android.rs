@@ -47,9 +47,42 @@ fn android_requires_an_explicit_safe_image() {
         vec!["--android-check", "kernel"],
         vec!["--android-check", "k", "i", "--disk", "test.img"],
         vec!["--check", "--android-check", "k", "i"],
+        vec!["--android"],
+        vec!["--android", "kernel"],
+        vec!["--android-frame-check"],
+        vec!["--android-frame-check", "kernel"],
+        vec!["--screenshot", "out.ppm"],
+        vec!["--android-check", "k", "i", "--screenshot", "out.ppm"],
     ] {
         assert!(!player().args(args).output().unwrap().status.success());
     }
+}
+#[test]
+#[ignore = "requires KVM, a trusted Arch kernel package and local ReDroid 12 ext4 image"]
+fn android_stream_renders_frames_and_accepts_input() {
+    let kernel = std::env::var_os("FEATHERDROID_TEST_KERNEL").unwrap();
+    let image = std::env::var_os("FEATHERDROID_ANDROID_IMAGE").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let shot = tmp.path().join("android.ppm");
+    let out = player()
+        .args(["--lite", "--android-frame-check"])
+        .arg(&kernel)
+        .arg(&image)
+        .arg("--screenshot")
+        .arg(&shot)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("Android 12 frames=") && text.contains("clean stop in"),
+        "{text}"
+    );
+    assert!(fs::read(&shot).unwrap().starts_with(b"P6\n640 360\n255\n"));
 }
 #[test]
 #[ignore = "requires KVM, a trusted Arch kernel package and local ReDroid 12 ext4 image"]

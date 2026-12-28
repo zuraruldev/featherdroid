@@ -1,7 +1,9 @@
 mod android;
+pub mod channel;
 mod devices;
 mod image;
 mod serial;
+pub mod session;
 #[cfg(test)]
 mod tests;
 
@@ -34,7 +36,7 @@ fn flat(selector: u16, kind: u8) -> kvm_segment {
         ..Default::default()
     }
 }
-fn start_cpu(kvm: &Kvm, cpu: &VcpuFd) -> Result<()> {
+pub(super) fn start_cpu(kvm: &Kvm, cpu: &VcpuFd) -> Result<()> {
     let mut cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
     // The supported CPUID snapshot may contain the host thread's APIC ID.
     for leaf in cpuid.as_mut_slice() {

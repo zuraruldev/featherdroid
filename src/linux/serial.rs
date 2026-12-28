@@ -5,6 +5,7 @@ use vm_superio::{Serial, Trigger, serial::NoEvents};
 use vmm_sys_util::eventfd::EventFd;
 
 const LIMIT: usize = 1 << 20;
+const STREAM_TAIL: usize = 4096;
 pub const READY: &str = "FEATHERDROID_READY pid=1";
 #[derive(Default)]
 pub struct Log {
@@ -14,12 +15,19 @@ pub struct Log {
     success: bool,
     pub stage: u8,
     android: bool,
+    streaming: bool,
     android_stage: u8,
 }
 impl Log {
     pub fn android() -> Self {
         Self {
             android: true,
+            ..Self::default()
+        }
+    }
+    pub fn streaming() -> Self {
+        Self {
+            streaming: true,
             ..Self::default()
         }
     }
@@ -81,14 +89,24 @@ impl Log {
 }
 impl Write for Log {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > LIMIT - self.bytes.len() {
+        if !self.streaming && buf.len() > LIMIT - self.bytes.len() {
             return Err(io::Error::other("serial log exceeds 1 MiB"));
         }
         for &b in buf {
             self.bytes.push(b);
             if b == b'\n' {
                 self.finish_line()?;
+                if self.streaming && self.bytes.len() > STREAM_TAIL * 2 {
+                    let drop = self.bytes.len() - STREAM_TAIL;
+                    self.bytes.drain(..drop);
+                    self.start = self.bytes.len();
+                }
             }
+        }
+        if self.streaming && self.bytes.len() > STREAM_TAIL * 4 {
+            let drop = self.bytes.len() - STREAM_TAIL;
+            self.bytes.drain(..drop);
+            self.start = self.start.saturating_sub(drop);
         }
         Ok(buf.len())
     }
@@ -115,4 +133,10 @@ pub fn attach(vm: &VmFd, android: bool) -> Result<Console> {
         Log::default()
     };
     Ok(Serial::new(Irq(irq), log))
+}
+pub fn attach_streaming(vm: &VmFd) -> Result<Console> {
+    let irq = EventFd::new(libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)?;
+    vm.register_irqfd(&irq, 4)
+        .context("register COM1 interrupt")?;
+    Ok(Serial::new(Irq(irq), Log::streaming()))
 }

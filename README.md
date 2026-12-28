@@ -1,6 +1,6 @@
 # FeatherDroid
 
-FeatherDroid is a Rust player for Linux x86-64 built directly on KVM. Version 0.4.0 boots **Android 12 headlessly** and checks the package manager. The desktop window still runs the interactive x86 diagnostic. The Android check exits after verification. It does not display Android, install APKs or run games.
+FeatherDroid is a Rust Android emulator and player for Linux x86-64 built directly on KVM. Version 0.5.0 runs **interactive Android 12 inside the native SDL2 desktop window** with live display frames, mouse touch/drag, keyboard input, Android navigation controls (Home, Back, Recents), and clean VM shutdown. The standalone KVM diagnostic, Linux boot check, VirtIO check, and headless Android check remain available.
 
 ## Try it
 
@@ -21,6 +21,32 @@ Press **Space** to boot. The guest draws the landscape and crosshair. Click the 
 | Fullscreen | F11 |
 | Leave fullscreen, otherwise quit | Esc |
 | Move focus and activate | Tab, Shift+Tab, Enter |
+
+## Run Android 12 in the desktop player
+
+Launch the interactive desktop player with a trusted packaged Arch kernel and the prepared ReDroid 12 image:
+
+```sh
+kernel=/usr/lib/modules/6.18.71-2-lts/vmlinuz
+image=target/android/redroid12.img
+./target/release/featherdroid --lite --android "$kernel" "$image"
+./target/release/featherdroid --general --android "$kernel" "$image"
+```
+
+| Android profile | Guest address space | Display | Frame cap |
+|---|---:|---:|---:|
+| General | 2048 MiB | 960 × 540 (200 dpi) | 30 fps |
+| Lite | 1536 MiB | 640 × 360 (160 dpi) | 15 fps |
+
+Click or drag inside the Android screen to send touch input, type directly while Android is focused, and use the side toolbar or `Alt+H` (Home), `Alt+B` (Back), `Alt+R` (Recents), `Alt+S` (Stop), `F5` (Restart), and `F11` (Fullscreen). Stopping or closing the window interrupts the KVM vCPU, joins the worker thread, and releases guest RAM and the temporary CoW overlay (stored on disk under `$XDG_CACHE_HOME/featherdroid` or `$HOME/.cache/featherdroid`, capped at 512 MiB of dirty pages).
+
+To verify live rendered frames, touch/navigation input response, and clean shutdown headlessly (optionally writing a P6 PPM screenshot without overwriting existing files):
+
+```sh
+./target/release/featherdroid --lite --android-frame-check "$kernel" "$image" --screenshot frame.ppm
+```
+
+Audio note: the pinned upstream ReDroid 12 image ships AOSP's stub `audio.primary.default.so` (no ALSA hardware audio output), so audio output is not claimed in v0.5.0.
 
 ## Boot Android 12 without a window
 
@@ -140,8 +166,8 @@ The ordinary suite excludes live KVM tests. Set `kernel` and `image` as above fo
 
 ## Scope
 
-The [Rust host](src/machine.rs) boots a single vCPU in 32-bit protected mode and supplies a flat framebuffer. The [diagnostic](guest/diagnostic.S) receives input in registers and yields with `HLT` after each frame. The desktop supports only that fixed, trusted program. It runs synchronously until it yields; this design is not suitable for arbitrary images. The desktop has no attached VirtIO devices, Android graphics stack or GPU acceleration. The desktop uses SDL software rendering.
+The [diagnostic host](src/machine.rs) boots a single vCPU in 32-bit protected mode and supplies a flat framebuffer. The [diagnostic guest](guest/diagnostic.S) receives input in registers and yields with `HLT` after each frame. Interactive Android mode (`--android`) runs full x86-64 Linux + Android 12 inside KVM with VirtIO-Block and VirtIO-Console frame/input streaming; both modes use SDL software rendering without host GPU passthrough yet.
 
-Next: connect Android display output and input to the desktop player. General is intended for a broader app library; Lite targets one game at a time, Magic Chess: Go Go or Seven Knights Idle Adventure. Compatibility, logins, ARM translation needs, FPS and RAM savings are unverified.
+Next: persistent per-edition storage, APK installation, and an app/game launcher in v0.6.0. General is intended for a broader app library; Lite targets one game at a time, Magic Chess: Go Go or Seven Knights Idle Adventure. Compatibility, logins, ARM translation needs, FPS and RAM savings are unverified.
 
-[Design](docs/superpowers/specs/2026-12-28-featherdroid-design.md) · [First boot](docs/superpowers/plans/2026-12-28-first-boot.md) · [Linux boot](docs/superpowers/plans/2026-12-28-linux-boot.md) · [Device checks](docs/superpowers/plans/2026-12-28-virtio.md) · [Android boot](docs/superpowers/plans/2026-12-28-android-boot.md)
+[Design](docs/superpowers/specs/2026-12-28-featherdroid-design.md) · [First boot](docs/superpowers/plans/2026-12-28-first-boot.md) · [Linux boot](docs/superpowers/plans/2026-12-28-linux-boot.md) · [Device checks](docs/superpowers/plans/2026-12-28-virtio.md) · [Android boot](docs/superpowers/plans/2026-12-28-android-boot.md) · [Android display](docs/superpowers/plans/2026-12-28-android-display.md)

@@ -13,6 +13,7 @@ pub enum Kind {
     Block { readonly: bool, size: u64 },
     Network,
     Keyboard,
+    Console,
 }
 impl Kind {
     fn features(self) -> u64 {
@@ -22,7 +23,7 @@ impl Kind {
                     (1 << 9) | (1 << 2) | (1 << 1) | (u64::from(readonly) << 5)
                 }
                 Self::Network => 1 << 5,
-                Self::Keyboard => 0,
+                Self::Keyboard | Self::Console => 0,
             }
     }
     fn id(self) -> u32 {
@@ -30,6 +31,7 @@ impl Kind {
             Self::Block { .. } => 2,
             Self::Network => 1,
             Self::Keyboard => 18,
+            Self::Console => 3,
         }
     }
 }
@@ -105,6 +107,7 @@ impl Transport {
                 cfg[2] = data.len() as u8;
                 cfg[8..8 + data.len()].copy_from_slice(data);
             }
+            Kind::Console => {}
         }
         cfg
     }
