@@ -1,29 +1,49 @@
 #[cfg(test)]
 mod checks;
 mod display;
+mod linux;
 mod player;
 mod text;
 use anyhow::{Result, bail, ensure};
 use featherdroid::{Input, Machine, Profile};
 
-const USAGE: &str = "featherdroid [--general | --lite] [--check]\n  --check   Boot the diagnostic and verify keyboard and pointer input without a window.";
-fn options(args: &[&str]) -> Result<(Profile, bool)> {
-    let mut selected = None;
-    let mut check = false;
-    for arg in args {
-        match *arg {
-            "--general" | "--lite" if selected.is_none() => {
-                selected = Some(if *arg == "--lite" {
+const USAGE: &str = "featherdroid [--general | --lite] [--check | --linux-check PATH]\n  --check              Test the diagnostic framebuffer and input without a window.\n  --linux-check PATH   Boot a trusted local x86-64 bzImage to PID 1 and exit.";
+#[derive(Debug, PartialEq, Eq)]
+enum Mode<'a> {
+    Window,
+    Diagnostic,
+    Linux(&'a str),
+}
+fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
+    let mut profile = None;
+    let mut mode = Mode::Window;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--general" | "--lite" if profile.is_none() => {
+                profile = Some(if arg == "--lite" {
                     Profile::Lite
                 } else {
                     Profile::General
                 })
             }
-            "--check" if !check => check = true,
+            "--check" | "--linux-check" if mode != Mode::Window => {
+                bail!("conflicting checks\n{USAGE}")
+            }
+            "--check" => mode = Mode::Diagnostic,
+            "--linux-check" => {
+                let path = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--linux-check requires a kernel path\n{USAGE}")
+                    })?;
+                mode = Mode::Linux(path);
+            }
             _ => bail!("Unknown or repeated option: {arg:?}\n{USAGE}"),
         }
     }
-    Ok((selected.unwrap_or(Profile::General), check))
+    Ok((profile.unwrap_or(Profile::General), mode))
 }
 fn check(p: Profile) -> Result<()> {
     let (w, h) = p.geometry();
@@ -60,9 +80,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let (profile, probe) = options(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-    if probe {
-        check(profile)
-    } else {
-        display::run(profile)
+    match probe {
+        Mode::Window => display::run(profile),
+        Mode::Diagnostic => check(profile),
+        Mode::Linux(path) => linux::check(profile, path),
     }
 }

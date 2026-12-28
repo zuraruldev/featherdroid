@@ -1,6 +1,6 @@
 [package]
 name = "featherdroid"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -10,8 +10,19 @@ fontdue = "0.9"
 kvm-bindings = "0.14"
 kvm-ioctls = "0.25"
 memmap2 = "0.9"
+linux-loader = { version = "0.14", default-features = false, features = ["bzimage"] }
+vm-memory = { version = "0.18", features = ["backend-mmap"] }
+vm-superio = "0.8"
+vmm-sys-util = "0.15"
+libc = "0.2"
 sdl2 = "0.39"
 
 [profile.release]
 strip = true
 lto = "thin"
+
+[build-dependencies]
+cpio = "0.5"
+
+[dev-dependencies]
+cpio = "0.5"

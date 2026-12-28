@@ -1,6 +1,6 @@
 # FeatherDroid
 
-FeatherDroid is a Rust desktop player for Linux x86-64 built directly on KVM. This first milestone boots a bundled x86 **diagnostic**, not Android. It does not install APKs or run games yet. It uses neither Waydroid nor a separate emulator process.
+FeatherDroid is a Rust desktop player for Linux x86-64 built directly on KVM. Version 0.2.0 boots a **real Linux kernel to PID 1** in the terminal. The desktop window still runs the interactive x86 diagnostic. Neither mode boots Android. It does not install APKs or run games yet. It uses neither Waydroid nor a separate emulator process.
 
 ## Try it
 
@@ -22,7 +22,26 @@ Press **Space** to boot. The guest draws the landscape and crosshair. Click the 
 | Leave fullscreen, otherwise quit | Esc |
 | Move focus and activate | Tab, Shift+Tab, Enter |
 
-## What the numbers mean
+## Boot Linux to userspace
+
+Use a **trusted local x86-64 Linux bzImage**. No kernel is included or downloaded. Use a relocatable kernel with x86 boot protocol 2.12 or newer that supports loading at 16 MiB, a built-in initramfs loader, ELF64 binaries, and a built-in 8250 serial console. The file size limit is 128 MiB. The host must allow KVM interrupt-controller, PIT and IRQ eventfd support. No root privileges are needed.
+
+On Arch, list the installed kernel images, then set `kernel` to one of the paths printed. The version below is an example.
+
+```sh
+ls /usr/lib/modules/*/vmlinuz
+kernel=/usr/lib/modules/6.18.71-2-lts/vmlinuz
+./target/release/featherdroid --lite --linux-check "$kernel"
+./target/release/featherdroid --general --linux-check "$kernel"
+```
+
+Linux gets one vCPU and **256 MiB in Lite** or **512 MiB in General**. Those are guest address-space limits, not measured RAM usage. This check needs no display. It does not use the host's initramfs or mount any host storage.
+
+The [boot code](src/linux/mod.rs) starts the kernel with a small, build-generated initramfs. Its [init program](guest/init.S) checks `getpid() == 1` and reports the guest's own kernel release via `uname`. The virtual COM1 console must receive that report followed by the exact line `FEATHERDROID_READY pid=1`. The host then tears down the VM and prints the result. Elapsed time includes image loading and teardown. This is a one-shot check, not an interactive shell or a graceful guest shutdown.
+
+A missing or incompatible image, guest panic, excess serial output (1 MiB) or 20-second timeout fails the command. If a boot times out, check for built-in serial console and initramfs support. Header validation is not image authentication. Only boot kernels you trust.
+
+## Desktop diagnostic settings
 
 | Diagnostic profile | Guest address space | Framebuffer | Presentation limit |
 |---|---:|---:|---:|
@@ -45,15 +64,15 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 # Include hardware tests and render into SDL's test display:
-SDL_VIDEODRIVER=dummy cargo test --locked -- --include-ignored
+FEATHERDROID_TEST_KERNEL="$kernel" SDL_VIDEODRIVER=dummy cargo test --locked -- --include-ignored
 ```
 
-The ordinary suite excludes live KVM tests. The full suite uses a real KVM vCPU even with the dummy video driver. To capture the window, set `FEATHERDROID_CAPTURE_DIR` to an existing empty directory for the full suite. The desktop test writes three PPM files without overwriting existing files.
+The ordinary suite excludes live KVM tests. Set `kernel` as above for the full suite. It uses a real KVM vCPU even with the dummy video driver. To capture the window, set `FEATHERDROID_CAPTURE_DIR` to an existing empty directory for the full suite. The desktop test writes three PPM files without overwriting existing files.
 
 ## Scope
 
-The [Rust host](src/machine.rs) boots a single vCPU in 32-bit protected mode and supplies a flat framebuffer. The [diagnostic](guest/diagnostic.S) receives input in registers and yields with `HLT` after each frame. Only the fixed, trusted program is supported. It runs synchronously until it yields; this design is not suitable for arbitrary images. There is no virtual disk, network, Android graphics stack or GPU acceleration. The desktop uses SDL software rendering.
+The [Rust host](src/machine.rs) boots a single vCPU in 32-bit protected mode and supplies a flat framebuffer. The [diagnostic](guest/diagnostic.S) receives input in registers and yields with `HLT` after each frame. The desktop supports only that fixed, trusted program. It runs synchronously until it yields; this design is not suitable for arbitrary images. There is no virtual disk, network, Android graphics stack or GPU acceleration. The desktop uses SDL software rendering.
 
-The next target is a Linux kernel and initramfs. Android requires compatible virtual devices and an Android system image. General is intended for a broader app library; Lite targets one game at a time, Magic Chess: Go Go or Seven Knights Idle Adventure. Compatibility, logins, ARM translation needs, FPS and RAM savings are unverified.
+Next: virtual devices for storage and input. Android requires compatible virtual devices and an Android system image. General is intended for a broader app library; Lite targets one game at a time, Magic Chess: Go Go or Seven Knights Idle Adventure. Compatibility, logins, ARM translation needs, FPS and RAM savings are unverified.
 
-[Design](docs/superpowers/specs/2026-12-28-featherdroid-design.md) · [Implementation plan](docs/superpowers/plans/2026-12-28-first-boot.md)
+[Design](docs/superpowers/specs/2026-12-28-featherdroid-design.md) · [First boot](docs/superpowers/plans/2026-12-28-first-boot.md) · [Linux boot](docs/superpowers/plans/2026-12-28-linux-boot.md)

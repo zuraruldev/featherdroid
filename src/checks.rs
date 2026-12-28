@@ -4,14 +4,14 @@ use sdl2::keyboard::Keycode;
 
 #[test]
 fn launch_contract() {
-    assert_eq!(options(&[]).unwrap(), (Profile::General, false));
+    assert_eq!(options(&[]).unwrap(), (Profile::General, Mode::Window));
     assert_eq!(
         options(&["--lite", "--check"]).unwrap(),
-        (Profile::Lite, true)
+        (Profile::Lite, Mode::Diagnostic)
     );
     assert_eq!(
         options(&["--check", "--general"]).unwrap(),
-        (Profile::General, true)
+        (Profile::General, Mode::Diagnostic)
     );
     assert!(options(&["--general", "--lite"]).is_err());
     assert!(options(&["--unknown"]).is_err());

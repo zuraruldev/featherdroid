@@ -1,0 +1,81 @@
+use anyhow::{Context, Result};
+use kvm_ioctls::VmFd;
+use std::io::{self, Write};
+use vm_superio::{Serial, Trigger, serial::NoEvents};
+use vmm_sys_util::eventfd::EventFd;
+
+const LIMIT: usize = 1 << 20;
+pub const READY: &str = "FEATHERDROID_READY pid=1";
+#[derive(Default)]
+pub struct Log {
+    bytes: Vec<u8>,
+    start: usize,
+    pub version: Option<String>,
+    success: bool,
+}
+impl Log {
+    pub fn ready(&self) -> bool {
+        self.success
+    }
+    fn finish_line(&mut self) -> io::Result<()> {
+        let raw = &self.bytes[self.start..self.bytes.len() - 1];
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        self.start = self.bytes.len();
+        if line == READY.as_bytes() && self.version.is_some() {
+            self.success = true;
+        }
+        let text = String::from_utf8_lossy(line);
+        if text.contains("Kernel panic") {
+            return Err(io::Error::other("guest kernel panic"));
+        }
+        if let Some(version) = text.strip_prefix("FEATHERDROID_RELEASE ")
+            && (1..=64).contains(&version.len())
+            && version.bytes().all(|b| b.is_ascii_graphic())
+        {
+            self.version = Some(version.to_owned());
+        }
+        Ok(())
+    }
+    pub fn tail(&self) -> String {
+        let bytes = &self.bytes[self.bytes.len().saturating_sub(1024)..];
+        bytes
+            .iter()
+            .map(|&b| match b {
+                b' '..=b'~' | b'\n' => b as char,
+                _ => ' ',
+            })
+            .collect()
+    }
+}
+impl Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > LIMIT - self.bytes.len() {
+            return Err(io::Error::other("serial log exceeds 1 MiB"));
+        }
+        for &b in buf {
+            self.bytes.push(b);
+            if b == b'\n' {
+                self.finish_line()?;
+            }
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct Irq(EventFd);
+impl Trigger for Irq {
+    type E = io::Error;
+    fn trigger(&self) -> io::Result<()> {
+        self.0.write(1)
+    }
+}
+pub type Console = Serial<Irq, NoEvents, Log>;
+pub fn attach(vm: &VmFd) -> Result<Console> {
+    let irq = EventFd::new(libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)?;
+    vm.register_irqfd(&irq, 4)
+        .context("register COM1 interrupt")?;
+    Ok(Serial::new(Irq(irq), Log::default()))
+}
