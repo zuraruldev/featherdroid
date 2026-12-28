@@ -47,7 +47,7 @@ fn layout_rejects_incompatible_images_and_overlaps() {
         setup_sects: 4,
         ..Default::default()
     };
-    let valid = |h| image::validate(h, 17 << 20, 256 << 20);
+    let valid = |h| image::validate(h, 17 << 20, 256 << 20, image::INITRD.len());
     assert!(valid(good).is_ok());
     for header in [
         setup_header { header: 0, ..good },
@@ -86,7 +86,7 @@ fn layout_rejects_incompatible_images_and_overlaps() {
     ] {
         assert!(valid(header).is_err());
     }
-    assert!(image::validate(good, 4096, 256 << 20).is_err());
+    assert!(image::validate(good, 4096, 256 << 20, image::INITRD.len()).is_err());
 }
 #[test]
 fn serial_requires_kernel_then_exact_line_and_limits_output() {

@@ -20,7 +20,7 @@ const HEADER: usize = 0x1f1;
 const MAX_BYTES: u64 = 128 << 20;
 const CMD: &[u8] = b"console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 rdinit=/init loglevel=4 acpi=off pci=off noapic i8042.nokbd i8042.noaux panic=-1\0";
 
-pub fn validate(h: setup_header, size: usize, ram: usize) -> Result<u64> {
+pub fn validate(h: setup_header, size: usize, ram: usize, init_size: usize) -> Result<u64> {
     ensure!(
         h.header == 0x53726448 && h.boot_flag == 0xaa55 && h.loadflags & 1 != 0,
         "invalid Linux bzImage header"
@@ -49,12 +49,9 @@ pub fn validate(h: setup_header, size: usize, ram: usize) -> Result<u64> {
         h.cmdline_size as usize >= CMD.len() - 1,
         "bzImage command line capacity too small"
     );
-    let initrd = (ram
-        .checked_sub(INITRD.len())
-        .context("initramfs too large")?
-        & !4095) as u64;
+    let initrd = (ram.checked_sub(init_size).context("initramfs too large")? & !4095) as u64;
     ensure!(
-        initrd + INITRD.len() as u64 <= u64::from(h.initrd_addr_max) + 1,
+        initrd + init_size as u64 <= u64::from(h.initrd_addr_max) + 1,
         "initramfs exceeds kernel address limit"
     );
     ensure!(
@@ -90,13 +87,14 @@ fn e820(addr: u64, size: u64, kind: u32) -> boot_e820_entry {
     }
 }
 
-pub fn load(path: &Path, ram: usize) -> Result<GuestMemoryMmap> {
+pub fn load(path: &Path, ram: usize, initrd_bytes: &[u8]) -> Result<GuestMemoryMmap> {
     let bytes = read(path)?;
     let header = bytes
         .get(HEADER..HEADER + size_of::<setup_header>())
         .and_then(setup_header::from_slice)
         .context("truncated bzImage header")?;
-    let initrd = validate(*header, bytes.len(), ram)?;
+    let init_size = initrd_bytes.len();
+    let initrd = validate(*header, bytes.len(), ram, init_size)?;
     let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), ram)])?;
     let loaded = BzImage::load(
         &mem,
@@ -108,7 +106,7 @@ pub fn load(path: &Path, ram: usize) -> Result<GuestMemoryMmap> {
         type_of_loader: 0xff,
         cmd_line_ptr: COMMAND as u32,
         ramdisk_image: initrd as u32,
-        ramdisk_size: INITRD.len() as u32,
+        ramdisk_size: init_size as u32,
         ..loaded.setup_header.context("missing bzImage header")?
     };
     let mut params = boot_params {
@@ -123,7 +121,7 @@ pub fn load(path: &Path, ram: usize) -> Result<GuestMemoryMmap> {
     ]);
     mem.write_obj(params, GuestAddress(PARAMS))?;
     mem.write_slice(CMD, GuestAddress(COMMAND))?;
-    mem.write_slice(INITRD, GuestAddress(initrd))?;
+    mem.write_slice(initrd_bytes, GuestAddress(initrd))?;
     // The Linux 32-bit entry protocol requires flat code/data at 0x10/0x18.
     mem.write_obj(0x00cf_9b00_0000_ffff_u64, GuestAddress(GDT + 16))?;
     mem.write_obj(0x00cf_9300_0000_ffff_u64, GuestAddress(GDT + 24))?;

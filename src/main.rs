@@ -7,16 +7,18 @@ mod text;
 use anyhow::{Result, bail, ensure};
 use featherdroid::{Input, Machine, Profile};
 
-const USAGE: &str = "featherdroid [--general | --lite] [--check | --linux-check PATH]\n  --check              Test the diagnostic framebuffer and input without a window.\n  --linux-check PATH   Boot a trusted local x86-64 bzImage to PID 1 and exit.";
+const USAGE: &str = "featherdroid [--general | --lite] [--check | --linux-check PATH | --devices-check PATH [--disk NEW_PATH]]\n  --check              Test the diagnostic framebuffer and input without a window.\n  --linux-check PATH   Boot a trusted local x86-64 bzImage to PID 1 and exit.\n  --devices-check PATH Verify disk, isolated Ethernet and keyboard using two Arch guest boots.\n  --disk NEW_PATH      Preserve the fresh 8 MiB test image; never overwrites files.";
 #[derive(Debug, PartialEq, Eq)]
 enum Mode<'a> {
     Window,
     Diagnostic,
     Linux(&'a str),
+    Devices(&'a str, Option<&'a str>),
 }
 fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
     let mut profile = None;
     let mut mode = Mode::Window;
+    let mut disk = None;
     let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
         match arg {
@@ -27,21 +29,36 @@ fn options<'a>(args: &[&'a str]) -> Result<(Profile, Mode<'a>)> {
                     Profile::General
                 })
             }
-            "--check" | "--linux-check" if mode != Mode::Window => {
+            "--check" | "--linux-check" | "--devices-check" if mode != Mode::Window => {
                 bail!("conflicting checks\n{USAGE}")
             }
             "--check" => mode = Mode::Diagnostic,
-            "--linux-check" => {
+            "--linux-check" | "--devices-check" => {
                 let path = args
                     .next()
                     .filter(|s| !s.is_empty() && !s.starts_with("--"))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("--linux-check requires a kernel path\n{USAGE}")
-                    })?;
-                mode = Mode::Linux(path);
+                    .ok_or_else(|| anyhow::anyhow!("{arg} requires a kernel path\n{USAGE}"))?;
+                mode = if arg == "--linux-check" {
+                    Mode::Linux(path)
+                } else {
+                    Mode::Devices(path, None)
+                };
+            }
+            "--disk" if disk.is_none() => {
+                disk = Some(
+                    args.next()
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .ok_or_else(|| anyhow::anyhow!("--disk requires an unused path"))?,
+                );
             }
             _ => bail!("Unknown or repeated option: {arg:?}\n{USAGE}"),
         }
+    }
+    if disk.is_some() {
+        let Mode::Devices(path, _) = mode else {
+            bail!("--disk requires --devices-check");
+        };
+        mode = Mode::Devices(path, disk);
     }
     Ok((profile.unwrap_or(Profile::General), mode))
 }
@@ -83,6 +100,7 @@ fn main() -> Result<()> {
     match probe {
         Mode::Window => display::run(profile),
         Mode::Diagnostic => check(profile),
-        Mode::Linux(path) => linux::check(profile, path),
+        Mode::Linux(path) => linux::check(profile, path, false, None),
+        Mode::Devices(path, disk) => linux::check(profile, path, true, disk),
     }
 }

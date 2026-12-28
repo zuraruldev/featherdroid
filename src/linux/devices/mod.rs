@@ -1,0 +1,133 @@
+mod archive;
+mod disk;
+mod packet;
+mod ring;
+#[cfg(test)]
+mod tests;
+mod transport;
+use anyhow::{Context, Result, ensure};
+use kvm_ioctls::VmFd;
+use std::fs::File;
+use transport::{Kind, Transport};
+use virtio_queue::QueueT;
+use vm_memory::GuestMemoryMmap;
+
+const FIRST: u64 = 0xd000_0000;
+const IRQS: [u32; 3] = [5, 10, 11];
+pub struct Bus<'a> {
+    vm: &'a VmFd,
+    mem: &'a GuestMemoryMmap,
+    file: &'a File,
+    devices: [Transport; 3],
+    pub injected: bool,
+}
+impl<'a> Bus<'a> {
+    pub fn new(
+        vm: &'a VmFd,
+        mem: &'a GuestMemoryMmap,
+        file: &'a File,
+        readonly: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            vm,
+            mem,
+            file,
+            devices: [
+                Transport::new(Kind::Block { readonly })?,
+                Transport::new(Kind::Network)?,
+                Transport::new(Kind::Keyboard)?,
+            ],
+            injected: false,
+        })
+    }
+    fn locate(addr: u64) -> Option<(usize, u32)> {
+        let relative = addr.checked_sub(FIRST)?;
+        (relative < 3 * 4096).then_some(((relative / 4096) as usize, (relative % 4096) as u32))
+    }
+    pub fn read(&self, addr: u64, data: &mut [u8]) {
+        if let Some((i, reg)) = Self::locate(addr) {
+            self.devices[i].read(reg, data);
+        } else {
+            data.fill(0xff);
+        }
+    }
+    pub fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
+        let Some((i, reg)) = Self::locate(addr) else {
+            return Ok(());
+        };
+        let d = &mut self.devices[i];
+        let Some(q) = d.write(reg, data, self.mem)? else {
+            return Ok(());
+        };
+        let done = match (d.kind, q) {
+            (Kind::Block { readonly }, 0) => {
+                disk::service(self.file, readonly, &mut d.queues[0], self.mem)?
+            }
+            (Kind::Network, 1) => packet::service(&mut d.queues, self.mem)?,
+            (Kind::Keyboard, 1) => {
+                let queue = &mut d.queues[1];
+                let mut done = false;
+                for _ in 0..queue.size() {
+                    let Some(req) = ring::pop(queue, self.mem)? else {
+                        break;
+                    };
+                    req.complete(queue, self.mem, &[])?;
+                    done = true;
+                }
+                done
+            }
+            _ => false,
+        };
+        if done {
+            self.signal(i)?;
+        }
+        Ok(())
+    }
+    fn signal(&mut self, index: usize) -> Result<()> {
+        self.devices[index].interrupt = true;
+        self.vm.set_irq_line(IRQS[index], true)?;
+        self.vm.set_irq_line(IRQS[index], false)?;
+        Ok(())
+    }
+    pub fn inject(&mut self) -> Result<()> {
+        let keyboard = &mut self.devices[2];
+        ensure!(keyboard.active() && !self.injected, "keyboard is not ready");
+        let q = &mut keyboard.queues[0];
+        for event in [
+            [1, 0, 30, 0, 1, 0, 0, 0],
+            [0; 8],
+            [1, 0, 30, 0, 0, 0, 0, 0],
+            [0; 8],
+        ] {
+            let req = ring::pop(q, self.mem)?.context("keyboard has no event buffers")?;
+            ensure!(req.input.is_empty(), "invalid input event buffer");
+            req.complete(q, self.mem, &event)?;
+        }
+        self.injected = true;
+        self.signal(2)
+    }
+}
+
+pub fn probe(
+    kernel: &std::path::Path,
+    ram: usize,
+    path: Option<&std::path::Path>,
+) -> Result<String> {
+    use std::os::unix::fs::FileExt;
+    let archive = archive::build(kernel, false)?;
+    let disk = disk::create(path)?;
+    let release =
+        super::boot(kernel, ram, &archive, Some((&disk, false))).context("first device boot")?;
+    disk.sync_data()?;
+    let mut marker = [0; 16];
+    disk.read_exact_at(&mut marker, 4096)?;
+    ensure!(
+        &marker == b"FeatherDroidDisk",
+        "guest did not persist disk marker"
+    );
+    let verify = archive::build(kernel, true)?;
+    let second = super::boot(kernel, ram, &verify, Some((&disk, true)))
+        .context("read-only verification boot")?;
+    ensure!(release == second, "kernel version changed between boots");
+    Ok(release)
+}

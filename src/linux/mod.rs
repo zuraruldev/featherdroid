@@ -1,3 +1,4 @@
+mod devices;
 mod image;
 mod serial;
 #[cfg(test)]
@@ -68,12 +69,28 @@ fn start_cpu(kvm: &Kvm, cpu: &VcpuFd) -> Result<()> {
     })?;
     Ok(())
 }
-fn run(cpu: &mut VcpuFd, console: &mut serial::Console) -> Result<()> {
+fn run(
+    cpu: &mut VcpuFd,
+    console: &mut serial::Console,
+    mut bus: Option<devices::Bus<'_>>,
+) -> Result<()> {
     loop {
         match cpu.run() {
             Ok(VcpuExit::IoOut(port, buf)) if (COM1..COM1 + 8).contains(&port) => {
                 for byte in buf {
                     console.write((port - COM1) as u8, *byte)?;
+                }
+                if let Some(devices) = bus.as_mut() {
+                    let log = console.writer();
+                    if log.stage == 3 && !devices.injected {
+                        devices.inject()?;
+                    }
+                    if log.ready() {
+                        ensure!(
+                            log.stage == 4 && devices.injected,
+                            "guest omitted device checks"
+                        );
+                    }
                 }
                 if console.writer().ready() {
                     return Ok(());
@@ -86,16 +103,30 @@ fn run(cpu: &mut VcpuFd, console: &mut serial::Console) -> Result<()> {
             }
             // Without a real-time clock, don't leave its update-in-progress bit set.
             Ok(VcpuExit::IoIn(0x71, buf)) => buf.fill(0),
-            Ok(VcpuExit::IoIn(_, buf) | VcpuExit::MmioRead(_, buf)) => buf.fill(0xff),
-            Ok(VcpuExit::IoOut(_, _) | VcpuExit::MmioWrite(_, _)) => {}
+            Ok(VcpuExit::MmioRead(addr, buf)) => match &bus {
+                Some(devices) => devices.read(addr, buf),
+                None => buf.fill(0xff),
+            },
+            Ok(VcpuExit::MmioWrite(addr, buf)) => {
+                if let Some(devices) = bus.as_mut() {
+                    devices.write(addr, buf)?;
+                }
+            }
+            Ok(VcpuExit::IoIn(_, buf)) => buf.fill(0xff),
+            Ok(VcpuExit::IoOut(_, _)) => {}
             Ok(other) => bail!("Linux stopped before PID 1: {other:?}"),
             Err(e) if e.errno() == libc::EINTR => continue,
             Err(e) => return Err(e).context("KVM_RUN failed"),
         }
     }
 }
-fn boot(path: &Path, ram: usize) -> Result<String> {
-    let memory = image::load(path, ram)?;
+fn boot(
+    path: &Path,
+    ram: usize,
+    initrd: &[u8],
+    disk: Option<(&std::fs::File, bool)>,
+) -> Result<String> {
+    let memory = image::load(path, ram, initrd)?;
     let kvm = Kvm::new().context("cannot open /dev/kvm; check virtualization and permissions")?;
     ensure!(
         kvm.get_api_version() == KVM_API_VERSION as i32,
@@ -122,7 +153,10 @@ fn boot(path: &Path, ram: usize) -> Result<String> {
     let mut console = serial::attach(&vm)?;
     let mut cpu = vm.create_vcpu(0)?;
     start_cpu(&kvm, &cpu)?;
-    run(&mut cpu, &mut console)
+    let bus = disk
+        .map(|(file, readonly)| devices::Bus::new(&vm, &memory, file, readonly))
+        .transpose()?;
+    run(&mut cpu, &mut console, bus)
         .with_context(|| format!("Guest serial tail:\n{}", console.writer().tail()))?;
     console
         .into_writer()
@@ -132,30 +166,42 @@ fn boot(path: &Path, ram: usize) -> Result<String> {
 
 // Only used by the one-shot CLI. Returning an error from main ends this process
 // even if a broken kernel is still blocked inside KVM_RUN on the worker thread.
-pub fn check(profile: Profile, path: &str) -> Result<()> {
+pub fn check(profile: Profile, path: &str, devices: bool, disk: Option<&str>) -> Result<()> {
     let mib = match profile {
         Profile::Lite => 256,
         Profile::General => 512,
     };
     let path = path.to_owned();
+    let disk = disk.map(std::path::PathBuf::from);
     let (tx, rx) = mpsc::sync_channel(1);
     let start = Instant::now();
     let worker = std::thread::Builder::new()
         .name("linux-kvm".into())
         .spawn(move || {
-            let _ = tx.send(boot(Path::new(&path), mib << 20));
+            let outcome = if devices {
+                devices::probe(Path::new(&path), mib << 20, disk.as_deref())
+            } else {
+                boot(Path::new(&path), mib << 20, image::INITRD, None)
+            };
+            let _ = tx.send(outcome);
         })?;
     let result = rx.recv_timeout(LIMIT).map_err(|err| match err {
-        mpsc::RecvTimeoutError::Timeout => anyhow::anyhow!(
-            "Linux boot timed out after {}s before PID 1",
-            LIMIT.as_secs()
-        ),
+        mpsc::RecvTimeoutError::Timeout => {
+            anyhow::anyhow!("Linux check timed out after {}s", LIMIT.as_secs())
+        }
         mpsc::RecvTimeoutError::Disconnected => anyhow::anyhow!("Linux worker failed before PID 1"),
     })?;
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("Linux worker failed"))?;
     let version = result?;
+    if devices {
+        println!(
+            "{profile:?}: KVM, {mib} MiB guest, Linux version {version}, two boots in {} ms\ndisk=write+reboot+read ethernet=round-trip keyboard=down+up",
+            start.elapsed().as_millis()
+        );
+        return Ok(());
+    }
     println!(
         "{profile:?}: KVM, {mib} MiB guest, Linux version {version}, PID 1 in {} ms\n{}",
         start.elapsed().as_millis(),

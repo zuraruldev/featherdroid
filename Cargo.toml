@@ -1,6 +1,6 @@
 [package]
 name = "featherdroid"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 
@@ -16,13 +16,14 @@ vm-superio = "0.8"
 vmm-sys-util = "0.15"
 libc = "0.2"
 sdl2 = "0.39"
+virtio-bindings = "0.2.7"
+virtio-queue = "0.18"
+cpio = "0.5"
+tempfile = "3"
 
 [profile.release]
 strip = true
 lto = "thin"
 
 [build-dependencies]
-cpio = "0.5"
-
-[dev-dependencies]
 cpio = "0.5"

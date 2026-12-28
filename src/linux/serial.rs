@@ -12,6 +12,7 @@ pub struct Log {
     start: usize,
     pub version: Option<String>,
     success: bool,
+    pub stage: u8,
 }
 impl Log {
     pub fn ready(&self) -> bool {
@@ -21,11 +22,18 @@ impl Log {
         let raw = &self.bytes[self.start..self.bytes.len() - 1];
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         self.start = self.bytes.len();
+        self.stage = match (self.stage, line) {
+            (0, b"FD_DISK_OK") => 1,
+            (1, b"FD_NET_OK") => 2,
+            (2, b"FD_INPUT_OPEN") => 3,
+            (3, b"FD_KEY_OK") => 4,
+            (stage, _) => stage,
+        };
         if line == READY.as_bytes() && self.version.is_some() {
             self.success = true;
         }
         let text = String::from_utf8_lossy(line);
-        if text.contains("Kernel panic") {
+        if text.contains("Kernel panic") || text.contains("panicked at") {
             return Err(io::Error::other("guest kernel panic"));
         }
         if let Some(version) = text.strip_prefix("FEATHERDROID_RELEASE ")

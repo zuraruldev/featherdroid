@@ -40,6 +40,21 @@ fn main() -> std::io::Result<()> {
         &["-m", "elf_x86_64", "-static", "-s"],
         "init",
     );
+    println!("cargo:rerun-if-changed=guest/devices.rs");
+    let status = Command::new(env::var_os("RUSTC").unwrap())
+        .args([
+            "--edition=2024",
+            "--target=x86_64-unknown-linux-gnu",
+            "-Ctarget-feature=+crt-static",
+            "-Cpanic=abort",
+            "-Copt-level=s",
+            "-Cstrip=symbols",
+            "guest/devices.rs",
+            "-o",
+        ])
+        .arg(out.join("devices-init"))
+        .status()?;
+    assert!(status.success(), "building static device init failed");
     let init = fs::read(out.join("init"))?;
     let mut archive = Vec::new();
     Builder::new("dev")

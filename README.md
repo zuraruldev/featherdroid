@@ -1,10 +1,10 @@
 # FeatherDroid
 
-FeatherDroid is a Rust desktop player for Linux x86-64 built directly on KVM. Version 0.2.0 boots a **real Linux kernel to PID 1** in the terminal. The desktop window still runs the interactive x86 diagnostic. Neither mode boots Android. It does not install APKs or run games yet. It uses neither Waydroid nor a separate emulator process.
+FeatherDroid is a Rust desktop player for Linux x86-64 built directly on KVM. Version 0.3.0 boots **real Linux guests** to test virtual storage, isolated Ethernet and keyboard input. The desktop window still runs the interactive x86 diagnostic. It does not boot Android. It does not install APKs or run games yet. It uses neither Waydroid nor a separate emulator process.
 
 ## Try it
 
-You need Linux with hardware virtualization enabled and read/write access to `/dev/kvm`, recent stable Rust with Cargo (edition 2024), GNU binutils, a system linker, SDL2 and DejaVu Sans or Noto Sans. On Arch Linux the SDL2 compatibility package `sdl2-compat` works. The window uses Wayland or X11. Run as your normal user.
+You need Linux with hardware virtualization enabled and read/write access to `/dev/kvm`, recent stable Rust with Cargo (edition 2024), GNU binutils, a system linker, the x86_64-unknown-linux-gnu Rust target and static glibc for the guest, SDL2 and DejaVu Sans or Noto Sans. On Arch Linux the SDL2 compatibility package `sdl2-compat` works. The window uses Wayland or X11. Run as your normal user.
 
 ```sh
 cargo build --release --locked
@@ -41,6 +41,28 @@ The [boot code](src/linux/mod.rs) starts the kernel with a small, build-generate
 
 A missing or incompatible image, guest panic, excess serial output (1 MiB) or 20-second timeout fails the command. If a boot times out, check for built-in serial console and initramfs support. Header validation is not image authentication. Only boot kernels you trust.
 
+## Test VirtIO devices
+
+`--devices-check` boots two independent Linux VMs in sequence. This is a headless driver test. No guest window, elevated host permissions, network configuration or physical input capture is required.
+
+```sh
+# Use the installed Arch kernel selected above.
+./target/release/featherdroid --lite --devices-check "$kernel"
+./target/release/featherdroid --general --devices-check "$kernel"
+# Optional: save the new raw test disk. Choose a filename that does not exist.
+./target/release/featherdroid --lite --devices-check "$kernel" --disk probe.img
+```
+
+Use a **trusted Arch Linux kernel package** at `/usr/lib/modules/<release>/vmlinuz` with its matching drivers. This mode depends on built-in VirtIO block, evdev, packet sockets and devtmpfs support, and on guest support for loading compressed modules. The [archive builder](src/linux/devices/archive.rs) reads the package's Zstandard-compressed `failover`, `net_failover`, `virtio_net`, `virtio_input` and `virtio_mmio` modules. They load inside the guest only. No kernels or modules ship in this repository. Other distributions and custom kernel layouts are not supported by this check.
+
+The [Rust guest](guest/devices.rs) and [VirtIO bus](src/linux/devices/mod.rs) exercise these paths:
+
+- **Disk:** Linux writes and syncs a 4 KiB record on a new 8 MiB disk. The host destroys the first VM, checks the marker and starts a fresh VM with the same disk exposed read-only. Linux checks all 4 KiB. By default the disk is temporary. `--disk` creates a private new file and refuses existing files and symlinks. If a later step fails, the new file may remain. No existing disk is opened for reuse.
+- **Ethernet:** the guest exchanges an experimental Ethernet frame with a local responder in the VM process. It verifies the returned payload. There is no TAP interface, bridge, IP routing or internet access.
+- **Input:** after the guest opens the virtual keyboard, the host injects an A key press and release with synchronization events. The guest reads and validates them through evdev. It never reads your actual keyboard.
+
+Both guests must report the expected device results and PID 1 over the virtual console. Successful output ends with `disk=write+reboot+read ethernet=round-trip keyboard=down+up`. The entire check has a 20-second deadline. These diagnostic devices implement only the features used by the probe, not a full Android hardware platform.
+
 ## Desktop diagnostic settings
 
 | Diagnostic profile | Guest address space | Framebuffer | Presentation limit |
@@ -71,8 +93,8 @@ The ordinary suite excludes live KVM tests. Set `kernel` as above for the full s
 
 ## Scope
 
-The [Rust host](src/machine.rs) boots a single vCPU in 32-bit protected mode and supplies a flat framebuffer. The [diagnostic](guest/diagnostic.S) receives input in registers and yields with `HLT` after each frame. The desktop supports only that fixed, trusted program. It runs synchronously until it yields; this design is not suitable for arbitrary images. There is no virtual disk, network, Android graphics stack or GPU acceleration. The desktop uses SDL software rendering.
+The [Rust host](src/machine.rs) boots a single vCPU in 32-bit protected mode and supplies a flat framebuffer. The [diagnostic](guest/diagnostic.S) receives input in registers and yields with `HLT` after each frame. The desktop supports only that fixed, trusted program. It runs synchronously until it yields; this design is not suitable for arbitrary images. The desktop has no attached VirtIO devices, Android graphics stack or GPU acceleration. The desktop uses SDL software rendering.
 
-Next: virtual devices for storage and input. Android requires compatible virtual devices and an Android system image. General is intended for a broader app library; Lite targets one game at a time, Magic Chess: Go Go or Seven Knights Idle Adventure. Compatibility, logins, ARM translation needs, FPS and RAM savings are unverified.
+Next: explore booting an Android system image with compatible virtual devices. General is intended for a broader app library; Lite targets one game at a time, Magic Chess: Go Go or Seven Knights Idle Adventure. Compatibility, logins, ARM translation needs, FPS and RAM savings are unverified.
 
-[Design](docs/superpowers/specs/2026-12-28-featherdroid-design.md) · [First boot](docs/superpowers/plans/2026-12-28-first-boot.md) · [Linux boot](docs/superpowers/plans/2026-12-28-linux-boot.md)
+[Design](docs/superpowers/specs/2026-12-28-featherdroid-design.md) · [First boot](docs/superpowers/plans/2026-12-28-first-boot.md) · [Linux boot](docs/superpowers/plans/2026-12-28-linux-boot.md) · [Device checks](docs/superpowers/plans/2026-12-28-virtio.md)
